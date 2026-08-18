@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import math
 import operator
+import os
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
 from typing import Iterable, Mapping
 
@@ -31,6 +34,7 @@ class IQEncoding:
     component_dtype: str
     component_order: str = "IQ"
     scale: float = 1.0
+    zero_point: float = 0.0
 
     def __post_init__(self) -> None:
         try:
@@ -57,9 +61,18 @@ class IQEncoding:
             raise SignalValidationError(
                 f"encoding scale must be finite and non-zero, got {self.scale!r}"
             )
+        if (
+            not isinstance(self.zero_point, (int, float))
+            or isinstance(self.zero_point, bool)
+            or not math.isfinite(float(self.zero_point))
+        ):
+            raise SignalValidationError(
+                f"encoding zero_point must be finite, got {self.zero_point!r}"
+            )
         object.__setattr__(self, "component_dtype", dtype.str)
         object.__setattr__(self, "component_order", order)
         object.__setattr__(self, "scale", float(self.scale))
+        object.__setattr__(self, "zero_point", float(self.zero_point))
 
     @property
     def bytes_per_sample(self) -> int:
@@ -205,33 +218,144 @@ class SignalWindow:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class SignalBatch:
+    """A tensor batch plus the capture and range provenance for every row."""
+
+    iq: torch.Tensor
+    captures: tuple[CaptureRecord, ...]
+    window_ranges: tuple[tuple[int, int], ...]
+
+    @property
+    def emitter_ids(self) -> tuple[str, ...]:
+        return tuple(capture.emitter_id for capture in self.captures)
+
+    @property
+    def capture_ids(self) -> tuple[str, ...]:
+        return tuple(capture.capture_id for capture in self.captures)
+
+    @property
+    def source_ranges(self) -> tuple[tuple[Path, int, int], ...]:
+        return tuple(
+            (
+                capture.capture_path,
+                capture.source_sample_start + window_start,
+                capture.source_sample_start + window_stop,
+            )
+            for capture, (window_start, window_stop) in zip(
+                self.captures, self.window_ranges, strict=True
+            )
+        )
+
+    def pin_memory(self) -> SignalBatch:
+        """Support PyTorch ``DataLoader(pin_memory=True)`` for this custom batch."""
+
+        return SignalBatch(
+            iq=self.iq.pin_memory(),
+            captures=self.captures,
+            window_ranges=self.window_ranges,
+        )
+
+
+def collate_signal_windows(windows: Iterable[SignalWindow]) -> SignalBatch:
+    """Stack signal windows as ``[batch, 2, length]`` without losing provenance."""
+
+    batch = tuple(windows)
+    if not batch:
+        raise SignalValidationError("cannot collate an empty signal-window batch")
+    if not all(isinstance(window, SignalWindow) for window in batch):
+        raise SignalValidationError("signal batches require only SignalWindow values")
+    try:
+        iq = torch.stack(tuple(window.iq for window in batch))
+    except RuntimeError as error:
+        raise SignalValidationError(
+            f"cannot collate signal windows with incompatible tensor shapes: {error}"
+        ) from error
+    return SignalBatch(
+        iq=iq,
+        captures=tuple(window.capture for window in batch),
+        window_ranges=tuple(window.window_range for window in batch),
+    )
+
+
 class WindowDataset(torch.utils.data.Dataset[SignalWindow]):
     """A lazily decoded set of fixed-length windows."""
 
+    __slots__ = (
+        "_captures",
+        "_window_length",
+        "_stride",
+        "_normalization",
+        "_cumulative_windows",
+        "_window_count",
+        "_usable_emitter_ids",
+    )
+
     def __init__(
         self,
-        captures: tuple[CaptureRecord, ...],
+        captures: Iterable[CaptureRecord],
         *,
         window_length: int,
         stride: int,
         normalization: str,
     ) -> None:
+        if (
+            not isinstance(window_length, int)
+            or isinstance(window_length, bool)
+            or window_length <= 0
+        ):
+            raise SignalValidationError(
+                f"window_length must be a positive integer, got {window_length!r}"
+            )
+        if not isinstance(stride, int) or isinstance(stride, bool) or stride <= 0:
+            raise SignalValidationError(
+                f"stride must be a positive integer, got {stride!r}"
+            )
         if normalization not in {"none", "unit_power"}:
             raise SignalValidationError(
                 f"normalization must be 'none' or 'unit_power', got {normalization!r}"
             )
-        self.captures = captures
-        self.window_length = window_length
-        self.stride = stride
-        self.normalization = normalization
+        try:
+            capture_records = tuple(captures)
+        except TypeError as error:
+            raise SignalValidationError(
+                "WindowDataset requires an iterable of CaptureRecord values"
+            ) from error
+        if not all(isinstance(capture, CaptureRecord) for capture in capture_records):
+            raise SignalValidationError(
+                "WindowDataset requires only CaptureRecord values"
+            )
+        self._captures = capture_records
+        self._window_length = window_length
+        self._stride = stride
+        self._normalization = normalization
         cumulative_windows: list[int] = []
         total_windows = 0
-        for capture in captures:
+        usable_emitter_ids: set[str] = set()
+        for capture in capture_records:
             if capture.sample_count >= window_length:
                 total_windows += 1 + (capture.sample_count - window_length) // stride
+                usable_emitter_ids.add(capture.emitter_id)
             cumulative_windows.append(total_windows)
         self._cumulative_windows = tuple(cumulative_windows)
         self._window_count = total_windows
+        self._usable_emitter_ids = frozenset(usable_emitter_ids)
+
+    @property
+    def captures(self) -> tuple[CaptureRecord, ...]:
+        return self._captures
+
+    @property
+    def window_length(self) -> int:
+        return self._window_length
+
+    @property
+    def stride(self) -> int:
+        return self._stride
+
+    @property
+    def normalization(self) -> str:
+        return self._normalization
 
     def __len__(self) -> int:
         return self._window_count
@@ -313,8 +437,10 @@ class SignalCorpus:
     def _validate_capture_records(self) -> None:
         by_capture_id: dict[str, CaptureRecord] = {}
         by_group: dict[tuple[str, ...], CaptureRecord] = {}
-        file_sizes: dict[Path, int] = {}
-        intervals: dict[Path, list[tuple[int, int, CaptureRecord]]] = defaultdict(list)
+        file_stats: dict[Path, os.stat_result] = {}
+        intervals: dict[
+            tuple[int, int], list[tuple[int, int, CaptureRecord]]
+        ] = defaultdict(list)
         for capture in self.captures:
             if previous := by_capture_id.get(capture.capture_id):
                 raise SignalValidationError(
@@ -332,15 +458,17 @@ class SignalCorpus:
             else:
                 by_group[capture.split_group_id] = capture
 
-            if capture.capture_path not in file_sizes:
+            if capture.capture_path not in file_stats:
                 try:
-                    file_sizes[capture.capture_path] = capture.capture_path.stat().st_size
+                    file_stats[capture.capture_path] = capture.capture_path.stat()
                 except OSError as error:
                     raise SignalValidationError(
                         f"{capture.capture_path}: cannot access capture payload: "
                         f"{error.strerror}"
                     ) from error
-            file_size = file_sizes[capture.capture_path]
+            source_stat = file_stats[capture.capture_path]
+            file_size = source_stat.st_size
+            source_identity = (source_stat.st_dev, source_stat.st_ino)
             bytes_per_sample = capture.encoding.bytes_per_sample
             byte_start = capture.source_sample_start * bytes_per_sample
             byte_stop = byte_start + capture.sample_count * bytes_per_sample
@@ -349,21 +477,32 @@ class SignalCorpus:
                     f"{capture.capture_path}: capture {capture.capture_id!r} needs bytes "
                     f"[{byte_start}, {byte_stop}), but file size is {file_size} bytes"
                 )
-            intervals[capture.capture_path].append((byte_start, byte_stop, capture))
+            intervals[source_identity].append((byte_start, byte_stop, capture))
 
-        for path, source_intervals in intervals.items():
-            active: list[tuple[int, CaptureRecord]] = []
-            for start, stop, capture in sorted(
+        for source_intervals in intervals.values():
+            active_heap: list[tuple[int, int, tuple[str, ...]]] = []
+            active_groups: dict[
+                tuple[str, ...], dict[int, CaptureRecord]
+            ] = defaultdict(dict)
+            for serial, (start, stop, capture) in enumerate(sorted(
                 source_intervals, key=lambda item: (item[0], item[1], item[2].capture_id)
-            ):
-                active = [(end, other) for end, other in active if end > start]
-                for _, other in active:
-                    if other.split_group_id != capture.split_group_id:
-                        raise SignalValidationError(
-                            f"{path}: captures {other.capture_id!r} and "
-                            f"{capture.capture_id!r} overlap but use different split groups"
-                        )
-                active.append((stop, capture))
+            )):
+                while active_heap and active_heap[0][0] <= start:
+                    _, expired_serial, expired_group = heapq.heappop(active_heap)
+                    del active_groups[expired_group][expired_serial]
+                    if not active_groups[expired_group]:
+                        del active_groups[expired_group]
+                if active_groups and capture.split_group_id not in active_groups:
+                    other = next(iter(next(iter(active_groups.values())).values()))
+                    raise SignalValidationError(
+                        f"{other.capture_path} and {capture.capture_path}: captures "
+                        f"{other.capture_id!r} and {capture.capture_id!r} overlap but "
+                        "use different split groups"
+                    )
+                active_groups[capture.split_group_id][serial] = capture
+                heapq.heappush(
+                    active_heap, (stop, serial, capture.split_group_id)
+                )
 
     def split(
         self,
@@ -378,9 +517,9 @@ class SignalCorpus:
 
         ``ratios`` are train/validation/test targets weighted by pre-window complex
         sample counts. Assignment is deterministic for ``seed``, stratified by
-        emitter, and never divides a ``split_group_id``. Tails shorter than
-        ``window_length`` are dropped. ``normalization`` is ``"unit_power"`` or
-        ``"none"``.
+        emitter, reserves a usable group per emitter in each requested split, and
+        never divides a ``split_group_id``. Tails shorter than ``window_length``
+        are dropped. ``normalization`` is ``"unit_power"`` or ``"none"``.
         """
 
         if (
@@ -402,9 +541,9 @@ class SignalCorpus:
             raise SignalValidationError(f"seed must be an integer, got {seed!r}")
 
         train_captures, validation_captures, test_captures = self._split_captures(
-            split_ratios, seed
+            split_ratios, seed, window_length
         )
-        return SignalSplits(
+        splits = SignalSplits(
             train=WindowDataset(
                 train_captures,
                 window_length=window_length,
@@ -424,11 +563,29 @@ class SignalCorpus:
                 normalization=normalization,
             ),
         )
+        all_emitters = frozenset(capture.emitter_id for capture in self.captures)
+        for split_name, ratio, dataset in zip(
+            ("train", "validation", "test"),
+            split_ratios,
+            (splits.train, splits.validation, splits.test),
+            strict=True,
+        ):
+            if ratio <= 0:
+                continue
+            if missing_emitters := sorted(
+                all_emitters - dataset._usable_emitter_ids
+            ):
+                raise SignalValidationError(
+                    f"{split_name} split has no usable window for emitter "
+                    f"{missing_emitters[0]!r} at window_length {window_length}"
+                )
+        return splits
 
     def _split_captures(
         self,
         ratios: tuple[float, float, float],
         seed: int,
+        window_length: int,
     ) -> tuple[
         tuple[CaptureRecord, ...],
         tuple[CaptureRecord, ...],
@@ -453,6 +610,17 @@ class SignalCorpus:
                 key: sum(capture.sample_count for capture in captures)
                 for key, captures in groups.items()
             }
+            usable_groups = {
+                key
+                for key, captures in groups.items()
+                if any(capture.sample_count >= window_length for capture in captures)
+            }
+            if len(usable_groups) < len(positive_indices):
+                raise SignalValidationError(
+                    f"emitter {emitter_id!r} has {len(usable_groups)} split group(s) "
+                    f"with usable windows of length {window_length}, but "
+                    f"{len(positive_indices)} non-empty splits were requested"
+                )
             ordered_keys = sorted(
                 groups,
                 key=lambda key: (-weights[key], _seeded_group_digest(seed, key), key),
@@ -460,15 +628,20 @@ class SignalCorpus:
             total_weight = sum(weights.values())
             targets = tuple(total_weight * ratio for ratio in ratios)
             loads = [0, 0, 0]
-            group_counts = [0, 0, 0]
-            for position, group_id in enumerate(ordered_keys):
-                empty_splits = [
-                    index for index in positive_indices if group_counts[index] == 0
+            usable_group_counts = [0, 0, 0]
+            usable_groups_remaining = len(usable_groups)
+            group_assignments: dict[tuple[str, ...], int] = {}
+            for group_id in ordered_keys:
+                uncovered_splits = [
+                    index
+                    for index in positive_indices
+                    if usable_group_counts[index] == 0
                 ]
-                groups_remaining = len(ordered_keys) - position
+                group_is_usable = group_id in usable_groups
                 candidates = (
-                    empty_splits
-                    if groups_remaining == len(empty_splits)
+                    uncovered_splits
+                    if group_is_usable
+                    and usable_groups_remaining == len(uncovered_splits)
                     else positive_indices
                 )
                 split_index = min(
@@ -484,9 +657,22 @@ class SignalCorpus:
                         group_id,
                     ),
                 )
-                assigned[split_index].extend(groups[group_id])
+                group_assignments[group_id] = split_index
                 loads[split_index] += weights[group_id]
-                group_counts[split_index] += 1
+                if group_is_usable:
+                    usable_group_counts[split_index] += 1
+                    usable_groups_remaining -= 1
+            group_assignments = _refine_group_balance(
+                group_assignments,
+                weights,
+                usable_groups,
+                targets,
+                positive_indices,
+                seed,
+                emitter_id,
+            )
+            for group_id, split_index in group_assignments.items():
+                assigned[split_index].extend(groups[group_id])
 
         return (
             tuple(sorted(assigned[0], key=lambda capture: capture.capture_id)),
@@ -555,6 +741,122 @@ def _assignment_score(
     return error, hashlib.sha256(identity.encode("utf-8")).digest()
 
 
+def _refine_group_balance(
+    assignments: dict[tuple[str, ...], int],
+    weights: dict[tuple[str, ...], int],
+    usable_groups: set[tuple[str, ...]],
+    targets: tuple[float, float, float],
+    positive_indices: tuple[int, ...],
+    seed: int,
+    emitter_id: str,
+) -> dict[tuple[str, ...], int]:
+    """Improve small greedy partitions with bounded one/two-group exchanges."""
+
+    if len(assignments) > 20:
+        return assignments
+    refined = assignments.copy()
+
+    for _ in range(len(refined)):
+        members = {
+            index: tuple(sorted(key for key, value in refined.items() if value == index))
+            for index in positive_indices
+        }
+        loads = [0, 0, 0]
+        for group_id, split_index in refined.items():
+            loads[split_index] += weights[group_id]
+        current_error = sum(
+            ((loads[index] - targets[index]) / targets[index]) ** 2
+            for index in positive_indices
+        )
+        if current_error <= 1e-15:
+            break
+        best: tuple[
+            float,
+            bytes,
+            int,
+            int,
+            tuple[tuple[str, ...], ...],
+            tuple[tuple[str, ...], ...],
+        ] | None = None
+
+        for left_position, left_split in enumerate(positive_indices):
+            for right_split in positive_indices[left_position + 1 :]:
+                left_choices = _small_group_choices(members[left_split])
+                right_choices = _small_group_choices(members[right_split])
+                for moving_left in left_choices:
+                    for moving_right in right_choices:
+                        if not moving_left and not moving_right:
+                            continue
+                        next_left = (
+                            set(members[left_split]) - set(moving_left)
+                        ) | set(moving_right)
+                        next_right = (
+                            set(members[right_split]) - set(moving_right)
+                        ) | set(moving_left)
+                        if (
+                            not next_left
+                            or not next_right
+                            or not usable_groups.intersection(next_left)
+                            or not usable_groups.intersection(next_right)
+                        ):
+                            continue
+                        trial_loads = loads.copy()
+                        delta = sum(weights[key] for key in moving_right) - sum(
+                            weights[key] for key in moving_left
+                        )
+                        trial_loads[left_split] += delta
+                        trial_loads[right_split] -= delta
+                        error = sum(
+                            ((trial_loads[index] - targets[index]) / targets[index]) ** 2
+                            for index in positive_indices
+                        )
+                        if error >= current_error - 1e-15:
+                            continue
+                        identity = repr(
+                            (
+                                seed,
+                                emitter_id,
+                                left_split,
+                                right_split,
+                                moving_left,
+                                moving_right,
+                            )
+                        )
+                        candidate = (
+                            error,
+                            hashlib.sha256(identity.encode("utf-8")).digest(),
+                            left_split,
+                            right_split,
+                            moving_left,
+                            moving_right,
+                        )
+                        if best is None or candidate[:2] < best[:2]:
+                            best = candidate
+
+        if best is None:
+            break
+        _, _, left_split, right_split, moving_left, moving_right = best
+        for group_id in moving_left:
+            refined[group_id] = right_split
+        for group_id in moving_right:
+            refined[group_id] = left_split
+
+    final_loads = [0, 0, 0]
+    for group_id, split_index in refined.items():
+        final_loads[split_index] += weights[group_id]
+    final_error = sum(
+        ((final_loads[index] - targets[index]) / targets[index]) ** 2
+        for index in positive_indices
+    )
+    return refined if final_error <= 1e-15 else assignments
+
+
+def _small_group_choices(
+    groups: tuple[tuple[str, ...], ...],
+) -> tuple[tuple[tuple[str, ...], ...], ...]:
+    return ((), *((group,) for group in groups), *combinations(groups, 2))
+
+
 def _decode_window(
     capture: CaptureRecord,
     *,
@@ -586,8 +888,17 @@ def _decode_window(
             i_column, q_column = (
                 (0, 1) if capture.encoding.component_order == "IQ" else (1, 0)
             )
-            np.copyto(iq_values[0], mapped[:, i_column], casting="unsafe")
-            np.copyto(iq_values[1], mapped[:, q_column], casting="unsafe")
+            for target, source in ((0, i_column), (1, q_column)):
+                if (
+                    capture.encoding.zero_point == 0.0
+                    and capture.encoding.scale == 1.0
+                ):
+                    np.copyto(iq_values[target], mapped[:, source], casting="unsafe")
+                else:
+                    converted = mapped[:, source].astype(np.float64, copy=True)
+                    converted -= capture.encoding.zero_point
+                    converted *= capture.encoding.scale
+                    np.copyto(iq_values[target], converted, casting="unsafe")
             iq = torch.from_numpy(iq_values)
         finally:
             mapped._mmap.close()
@@ -596,16 +907,15 @@ def _decode_window(
             f"{capture.capture_path}: cannot decode window [{start}, {stop}): {error}"
         ) from error
 
-    if capture.encoding.scale != 1.0:
-        iq.mul_(capture.encoding.scale)
-
     if not torch.isfinite(iq).all():
         raise SignalValidationError(
             f"{capture.capture_path}: window [{start}, {stop}) contains non-finite I/Q values"
         )
     if normalization == "unit_power":
-        power = iq.square().sum(dim=0).mean()
-        if power > 0:
+        peak = iq.abs().max()
+        if peak > 0:
+            iq.div_(peak)
+            power = iq.square().sum(dim=0).mean()
             iq.mul_(power.rsqrt())
 
     return SignalWindow(
@@ -622,10 +932,12 @@ from ._genesys import load_genesys_hovering  # noqa: E402
 __all__ = [
     "CaptureRecord",
     "IQEncoding",
+    "SignalBatch",
     "SignalCorpus",
     "SignalSplits",
     "SignalValidationError",
     "SignalWindow",
     "WindowDataset",
+    "collate_signal_windows",
     "load_genesys_hovering",
 ]

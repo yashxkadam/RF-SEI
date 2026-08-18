@@ -60,6 +60,18 @@ def _read_record(metadata_path: Path) -> CaptureRecord:
             f"{metadata_path}: invalid JSON at line {error.lineno}, column {error.colno}: "
             f"{error.msg}"
         ) from error
+    except UnicodeDecodeError as error:
+        raise SignalValidationError(
+            f"{metadata_path}: capture metadata is not valid UTF-8: {error}"
+        ) from error
+    except RecursionError as error:
+        raise SignalValidationError(
+            f"{metadata_path}: capture metadata is nested too deeply: {error}"
+        ) from error
+    except ValueError as error:
+        raise SignalValidationError(
+            f"{metadata_path}: capture metadata contains an invalid JSON value: {error}"
+        ) from error
     except KeyError as error:
         raise SignalValidationError(
             f"{metadata_path}: missing required metadata field {error.args[0]!r}"

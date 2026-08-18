@@ -11,6 +11,8 @@ import numpy as np
 
 from . import SignalValidationError, SignalWindow, _decode_window, load_genesys_hovering
 
+_MAX_INSPECTION_SAMPLES = 1_000_000
+
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sei-signals")
@@ -21,7 +23,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     inspect.add_argument("capture", type=Path, help="capture .bin, .json, or stem")
     inspect.add_argument("--start", type=int, default=0, help="first complex sample")
-    inspect.add_argument("--length", type=int, default=4096, help="number of complex samples")
+    inspect.add_argument(
+        "--length",
+        type=int,
+        default=4096,
+        help=f"number of complex samples (maximum {_MAX_INSPECTION_SAMPLES})",
+    )
     inspect.add_argument(
         "--normalization",
         choices=("none", "unit_power"),
@@ -46,6 +53,14 @@ def _capture_path(value: Path) -> Path:
 
 
 def _inspect(args: argparse.Namespace) -> int:
+    if args.start < 0:
+        raise SignalValidationError(f"--start must be non-negative, got {args.start}")
+    if args.length <= 0:
+        raise SignalValidationError(f"--length must be positive, got {args.length}")
+    if args.length > _MAX_INSPECTION_SAMPLES:
+        raise SignalValidationError(
+            f"--length cannot exceed {_MAX_INSPECTION_SAMPLES}, got {args.length}"
+        )
     capture_path = _capture_path(args.capture)
     corpus = load_genesys_hovering(capture_path.parent)
     try:
@@ -57,10 +72,6 @@ def _inspect(args: argparse.Namespace) -> int:
     except StopIteration as error:
         raise SignalValidationError(f"{capture_path}: capture pair was not found") from error
 
-    if args.start < 0:
-        raise SignalValidationError(f"--start must be non-negative, got {args.start}")
-    if args.length <= 0:
-        raise SignalValidationError(f"--length must be positive, got {args.length}")
     window = _decode_window(
         capture,
         start=args.start,

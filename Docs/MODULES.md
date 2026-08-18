@@ -65,7 +65,7 @@ The generic input is one or more `CaptureRecord` objects. Each record contains:
 | `sample_count` | Number of complex I/Q samples in the capture. |
 | `sample_rate` | Samples per second, in Hz. |
 | `center_frequency` | Tuned radio frequency in Hz, or `None` when unknown. |
-| `encoding` | Binary component type, I/Q order, and optional scale. |
+| `encoding` | Binary component type, I/Q order, optional zero point, and scale. |
 | `source_sample_start` | First complex sample of this capture inside the payload. This allows several captures to share one file. |
 | `metadata` | Dataset-specific facts that must be preserved but are not needed by the generic pipeline. |
 
@@ -73,7 +73,8 @@ The generic input is one or more `CaptureRecord` objects. Each record contains:
 
 - `component_dtype`: NumPy dtype including byte order, such as `<f2`, `<f4`, or `<i2`.
 - `component_order`: `IQ` when I comes first, or `QI` when Q comes first.
-- `scale`: multiplier applied after conversion to float32; defaults to `1.0`.
+- `zero_point`: value subtracted before scaling; defaults to `0.0` and supports formats such as unsigned 8-bit I/Q.
+- `scale`: multiplier applied after zero-point removal; defaults to `1.0`.
 
 The current GENESYS dataset is loaded with:
 
@@ -133,6 +134,21 @@ Each `SignalWindow` contains:
 
 `WindowDataset` also exposes `capture_ids`, `capture_paths`, and `split_group_ids` so split membership can be audited without decoding signal data.
 
+For normal PyTorch batching, pass `collate_signal_windows` to `DataLoader`. It returns a `SignalBatch` with a stacked `[B, 2, L]` tensor plus each row's capture and window range:
+
+```python
+from torch.utils.data import DataLoader
+from sei.signals import collate_signal_windows
+
+loader = DataLoader(
+    splits.train,
+    batch_size=64,
+    num_workers=2,
+    collate_fn=collate_signal_windows,
+)
+batch = next(iter(loader))
+```
+
 ### Processing flow
 
 1. A dataset loader reads metadata and creates normalized `CaptureRecord` values.
@@ -141,7 +157,7 @@ Each `SignalWindow` contains:
 4. Each split builds a compact cumulative window index. It stores one count per capture, not one object per possible window.
 5. `dataset[index]` finds the capture and sample range with binary search.
 6. Only that requested range is memory-mapped from disk.
-7. Components are reordered if needed, scaled, and copied into an owned float32 `[2, L]` tensor.
+7. Components are reordered if needed, zero-point corrected, scaled, and copied into an owned float32 `[2, L]` tensor.
 8. The memory map is closed immediately.
 9. Optional power normalization is applied and the tensor plus provenance is returned.
 
@@ -153,17 +169,18 @@ The full multi-gigabyte dataset is never loaded into memory.
 - Only complete windows are returned.
 - A final partial window is dropped; it is never padded silently.
 - A capture shorter than `window_length` contributes zero windows.
+- Splitting fails if a requested split would have no usable window for any emitter.
 - Negative dataset indices work like normal Python indexing.
-- Window membership does not affect split membership. Changing length, stride, or normalization with the same records and seed keeps the same captures in each split.
+- Windows are created only after groups are assigned. `window_length` may affect assignment when needed to reserve one usable group per emitter in every requested split; stride and normalization never affect capture membership.
 
 ### Power normalization
 
 Two modes are supported:
 
-- `none`: preserve decoded amplitudes, apart from encoding scale.
+- `none`: preserve decoded amplitudes, apart from encoding zero-point correction and scale.
 - `unit_power`: divide each window by the square root of `mean(I² + Q²)` so its average complex-sample power is one.
 
-An all-zero window remains zero. Non-finite values such as NaN or infinity raise `SignalValidationError` when their window is accessed.
+An all-zero window remains zero. Normalization is peak-scaled internally so very large or very small finite float32 signals remain stable. Non-finite values such as NaN or infinity raise `SignalValidationError` when their window is accessed.
 
 ### Leakage-safe splitting
 
@@ -174,12 +191,13 @@ The module prevents this as follows:
 - Captures are grouped by the explicit `split_group_id` before windowing.
 - A group must contain only one emitter label.
 - A group is assigned whole; none of its captures or windows can enter another split.
-- Overlapping ranges in a shared payload must use the same split group. Conflicting overlaps are rejected.
-- Groups are balanced separately for each emitter so every requested non-empty split contains that emitter.
+- Overlapping ranges in a shared payload must use the same split group. Conflicting overlaps are rejected even when different paths are hard links to the same file.
+- Groups are balanced separately for each emitter so every requested non-empty split contains a usable window for that emitter.
 - Balance targets use the number of source samples, which handles groups with very different durations better than counting groups alone.
+- Small per-emitter group sets receive bounded deterministic refinement when an exact weighted target is reachable; otherwise ratios remain best-effort targets because groups cannot be divided.
 - Assignment is deterministic. Large groups are considered first, and SHA-256-based ordering resolves seeded ties without relying on Python's changing hash order.
 
-If an emitter has fewer split groups than the number of requested non-empty splits, splitting fails clearly instead of weakening the leakage rule.
+If an emitter has too few total groups or too few groups long enough for the requested window in order to cover every non-empty split, splitting fails clearly instead of weakening the leakage rule.
 
 ### Generic validation
 
@@ -245,7 +263,7 @@ uv run sei-signals inspect \
   --output inspection.png
 ```
 
-The capture argument may be a `.bin` path, matching `.json` path, or extensionless stem. Without `--output`, Matplotlib opens the figure interactively. With `--output`, a headless backend is used and the image is saved.
+The capture argument may be a `.bin` path, matching `.json` path, or extensionless stem. Inspection length is capped at 1,000,000 complex samples to prevent accidental FFT memory exhaustion. Invalid ranges are rejected before dataset indexing. Without `--output`, Matplotlib opens the figure interactively. With `--output`, a headless backend is used and the image is saved.
 
 The current command resolves captures through the GENESYS loader. Plotting operates on the generic `SignalWindow`; a future dataset command only needs to supply a record through its own loader.
 
@@ -271,10 +289,13 @@ The signals tests cover:
 - QI-ordered integer components and encoding scale.
 - Missing pairs, invalid JSON fields, wrong datatype, identity mismatches, and wrong binary sizes.
 - Window shapes, strides, half-open ranges, short captures, and capture boundaries.
-- Unit-power normalization and all-zero signals.
+- Unit-power normalization for zero, very large, and very small signals.
 - Deterministic grouped splits and uneven group balancing.
 - No shared capture IDs, split groups, or source ranges across splits.
-- Rejection of conflicting overlapping ranges.
+- Rejection of conflicting overlapping ranges, including hard-linked path aliases.
+- Direct dataset configuration validation and empty-emitter-window rejection.
+- PyTorch collation with single-process and worker-process loading.
+- Invalid UTF-8 and oversized JSON numeric values.
 - Installed CLI metadata and plot generation.
 
 Run them with:

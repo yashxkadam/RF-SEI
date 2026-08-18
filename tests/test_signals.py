@@ -15,6 +15,7 @@ from sei.signals import (
     IQEncoding,
     SignalCorpus,
     SignalValidationError,
+    WindowDataset,
     load_genesys_hovering,
 )
 
@@ -519,6 +520,41 @@ def test_grouped_split_ratios_balance_uneven_source_lengths(tmp_path: Path) -> N
     assert all(abs(load - target) / target <= 0.20 for load, target in zip(loads, targets))
 
 
+def test_grouped_split_refines_an_avoidable_greedy_ratio_miss(tmp_path: Path) -> None:
+    weights = (29, 53, 92, 79, 48, 19)
+    capture_path = tmp_path / "exact-groups.raw"
+    capture_path.write_bytes(bytes(sum(weights) * 4))
+    records: list[CaptureRecord] = []
+    source_start = 0
+    for index, sample_count in enumerate(weights):
+        records.append(
+            CaptureRecord(
+                capture_id=f"capture-{index}",
+                capture_path=capture_path,
+                emitter_id="device-a",
+                split_group_id=("device-a", f"session-{index}"),
+                sample_count=sample_count,
+                sample_rate=1_000_000,
+                center_frequency=None,
+                encoding=IQEncoding("<f2"),
+                source_sample_start=source_start,
+            )
+        )
+        source_start += sample_count
+
+    splits = SignalCorpus(records).split(
+        window_length=1,
+        ratios=(0.7, 0.15, 0.15),
+        seed=0,
+        normalization="none",
+    )
+
+    assert tuple(
+        sum(capture.sample_count for capture in dataset.captures)
+        for dataset in (splits.train, splits.validation, splits.test)
+    ) == (224, 48, 48)
+
+
 def test_corpus_rejects_overlapping_source_ranges_in_different_split_groups(
     tmp_path: Path,
 ) -> None:
@@ -606,3 +642,374 @@ def test_lazy_window_index_skips_short_captures_at_capture_boundaries(
     assert train[0].metadata["transmission_number"] == 15
     assert train[1].metadata["transmission_number"] == 16
     assert train[-1].capture_id == train[1].capture_id
+
+
+@pytest.mark.parametrize("amplitude", [2.0e20, 1.0e-30])
+def test_unit_power_normalization_is_stable_for_extreme_float32_values(
+    tmp_path: Path,
+    amplitude: float,
+) -> None:
+    capture_path = tmp_path / "extreme.raw"
+    capture_path.write_bytes(
+        struct.pack("<4f", amplitude, -amplitude, -amplitude, amplitude)
+    )
+    record = CaptureRecord(
+        capture_id="extreme",
+        capture_path=capture_path,
+        emitter_id="device-a",
+        split_group_id=("session-1",),
+        sample_count=2,
+        sample_rate=1_000_000,
+        center_frequency=None,
+        encoding=IQEncoding("<f4"),
+    )
+
+    window = SignalCorpus([record]).split(
+        window_length=2,
+        ratios=(1.0, 0.0, 0.0),
+        normalization="unit_power",
+    ).train[0]
+
+    assert torch.isfinite(window.iq).all()
+    assert torch.count_nonzero(window.iq) == 4
+    power = window.iq.to(torch.float64).square().sum(dim=0).mean()
+    torch.testing.assert_close(power, torch.tensor(1.0, dtype=torch.float64))
+
+
+def test_corpus_treats_hard_linked_paths_as_one_payload(tmp_path: Path) -> None:
+    first_path = tmp_path / "first.raw"
+    second_path = tmp_path / "alias.raw"
+    first_path.write_bytes(bytes(16))
+    try:
+        os.link(first_path, second_path)
+    except OSError as error:
+        pytest.skip(f"hard links are unavailable: {error}")
+
+    common = {
+        "emitter_id": "device-a",
+        "sample_count": 4,
+        "sample_rate": 1_000_000,
+        "center_frequency": None,
+        "encoding": IQEncoding("<f2"),
+    }
+    records = [
+        CaptureRecord(
+            capture_id="first",
+            capture_path=first_path,
+            split_group_id=("session-1",),
+            **common,
+        ),
+        CaptureRecord(
+            capture_id="alias",
+            capture_path=second_path,
+            split_group_id=("session-2",),
+            **common,
+        ),
+    ]
+
+    with pytest.raises(SignalValidationError, match="overlap.*different split groups"):
+        SignalCorpus(records)
+
+
+@pytest.mark.parametrize(
+    ("window_length", "stride"),
+    [(0, 1), (-1, 1), (True, 1), (1, 0), (1, -1), (1, True)],
+)
+def test_window_dataset_validates_direct_construction(
+    tmp_path: Path,
+    window_length: int,
+    stride: int,
+) -> None:
+    capture_path = tmp_path / "capture.raw"
+    capture_path.write_bytes(bytes(4))
+    record = CaptureRecord(
+        capture_id="capture",
+        capture_path=capture_path,
+        emitter_id="device-a",
+        split_group_id=("session-1",),
+        sample_count=1,
+        sample_rate=1_000_000,
+        center_frequency=None,
+        encoding=IQEncoding("<f2"),
+    )
+
+    with pytest.raises(SignalValidationError):
+        WindowDataset(
+            [record],
+            window_length=window_length,
+            stride=stride,
+            normalization="none",
+        )
+
+
+def test_window_dataset_copies_capture_membership(tmp_path: Path) -> None:
+    capture_path = tmp_path / "capture.raw"
+    capture_path.write_bytes(bytes(4))
+    record = CaptureRecord(
+        capture_id="capture",
+        capture_path=capture_path,
+        emitter_id="device-a",
+        split_group_id=("session-1",),
+        sample_count=1,
+        sample_rate=1_000_000,
+        center_frequency=None,
+        encoding=IQEncoding("<f2"),
+    )
+    captures = [record]
+
+    dataset = WindowDataset(
+        captures,
+        window_length=1,
+        stride=1,
+        normalization="none",
+    )
+    captures.clear()
+
+    assert dataset.captures == (record,)
+    assert len(dataset) == 1
+    assert dataset[0].capture_id == "capture"
+
+
+def test_split_rejects_an_emitter_without_usable_windows(tmp_path: Path) -> None:
+    capture_path = tmp_path / "shared.raw"
+    capture_path.write_bytes(bytes(12))
+    records = [
+        CaptureRecord(
+            capture_id="short",
+            capture_path=capture_path,
+            emitter_id="device-a",
+            split_group_id=("device-a", "session-1"),
+            sample_count=1,
+            sample_rate=1_000_000,
+            center_frequency=None,
+            encoding=IQEncoding("<f2"),
+            source_sample_start=0,
+        ),
+        CaptureRecord(
+            capture_id="usable",
+            capture_path=capture_path,
+            emitter_id="device-b",
+            split_group_id=("device-b", "session-1"),
+            sample_count=2,
+            sample_rate=1_000_000,
+            center_frequency=None,
+            encoding=IQEncoding("<f2"),
+            source_sample_start=1,
+        ),
+    ]
+
+    with pytest.raises(SignalValidationError) as error:
+        SignalCorpus(records).split(
+            window_length=2,
+            ratios=(1.0, 0.0, 0.0),
+            normalization="none",
+        )
+
+    assert "emitter 'device-a'" in str(error.value)
+    assert "usable" in str(error.value)
+
+
+def test_split_reserves_usable_groups_for_every_requested_split(tmp_path: Path) -> None:
+    weights = (181, 40, 122, 58, 24, 170)
+    capture_path = tmp_path / "mixed-length-groups.raw"
+    capture_path.write_bytes(bytes(sum(weights) * 4))
+    records: list[CaptureRecord] = []
+    source_start = 0
+    for index, sample_count in enumerate(weights):
+        records.append(
+            CaptureRecord(
+                capture_id=f"capture-{index}",
+                capture_path=capture_path,
+                emitter_id="device-a",
+                split_group_id=("device-a", f"session-{index}"),
+                sample_count=sample_count,
+                sample_rate=1_000_000,
+                center_frequency=None,
+                encoding=IQEncoding("<f2"),
+                source_sample_start=source_start,
+            )
+        )
+        source_start += sample_count
+
+    splits = SignalCorpus(records).split(
+        window_length=100,
+        ratios=(0.7, 0.15, 0.15),
+        seed=0,
+        normalization="none",
+    )
+
+    for dataset in (splits.train, splits.validation, splits.test):
+        assert any(capture.sample_count >= 100 for capture in dataset.captures)
+        assert len(dataset) > 0
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_signal_windows_have_a_supported_pytorch_collator(
+    tmp_path: Path,
+    num_workers: int,
+) -> None:
+    from sei.signals import SignalBatch, collate_signal_windows
+
+    _write_capture(
+        tmp_path,
+        iq=((1.0, -1.0), (2.0, -2.0), (3.0, -3.0), (4.0, -4.0)),
+    )
+    dataset = load_genesys_hovering(tmp_path).split(
+        window_length=2,
+        stride=2,
+        ratios=(1.0, 0.0, 0.0),
+        normalization="none",
+    ).train
+
+    batch = next(
+        iter(
+            torch.utils.data.DataLoader(
+                dataset,
+                batch_size=2,
+                collate_fn=collate_signal_windows,
+                num_workers=num_workers,
+            )
+        )
+    )
+
+    assert isinstance(batch, SignalBatch)
+    assert batch.iq.shape == (2, 2, 2)
+    assert batch.emitter_ids == ("m1007", "m1007")
+    assert batch.capture_ids == (
+        "uav3_12ft_burst2_14",
+        "uav3_12ft_burst2_14",
+    )
+    assert batch.window_ranges == ((0, 2), (2, 4))
+
+
+@pytest.mark.parametrize(
+    "invalid_document",
+    [
+        pytest.param(b"\xff", id="invalid-utf8"),
+        pytest.param(
+            b'{"captures":{"core:center_frequency":' + b"1" * 5000 + b"}}",
+            id="oversized-integer",
+        ),
+        pytest.param(
+            b'{"nested":' * 10_000 + b"0" + b"}" * 10_000,
+            id="deeply-nested",
+        ),
+    ],
+)
+def test_genesys_loader_wraps_all_invalid_json_values(
+    tmp_path: Path,
+    invalid_document: bytes,
+) -> None:
+    capture_path = _write_capture(tmp_path)
+    metadata_path = capture_path.with_suffix(".json")
+    metadata_path.write_bytes(invalid_document)
+
+    with pytest.raises(SignalValidationError) as error:
+        load_genesys_hovering(tmp_path)
+
+    assert str(metadata_path.resolve()) in str(error.value)
+
+
+def test_inspection_rejects_invalid_ranges_before_indexing(tmp_path: Path) -> None:
+    missing_capture = tmp_path / "missing" / "capture.bin"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "sei.signals",
+            "inspect",
+            str(missing_capture),
+            "--start",
+            "-1",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 2
+    assert "--start must be non-negative" in result.stderr
+    assert "dataset directory does not exist" not in result.stderr
+
+    oversized = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "sei.signals",
+            "inspect",
+            str(missing_capture),
+            "--length",
+            "1000001",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert oversized.returncode == 2
+    assert "--length cannot exceed 1000000" in oversized.stderr
+    assert "dataset directory does not exist" not in oversized.stderr
+
+
+def test_unsigned_iq_encoding_supports_zero_point_conversion(tmp_path: Path) -> None:
+    capture_path = tmp_path / "unsigned.raw"
+    capture_path.write_bytes(bytes((0, 255)))
+    record = CaptureRecord(
+        capture_id="unsigned",
+        capture_path=capture_path,
+        emitter_id="device-a",
+        split_group_id=("session-1",),
+        sample_count=1,
+        sample_rate=1_000_000,
+        center_frequency=None,
+        encoding=IQEncoding("u1", zero_point=127.5, scale=1.0 / 127.5),
+    )
+
+    window = SignalCorpus([record]).split(
+        window_length=1,
+        ratios=(1.0, 0.0, 0.0),
+        normalization="none",
+    ).train[0]
+
+    torch.testing.assert_close(window.iq, torch.tensor([[-1.0], [1.0]]))
+
+
+def test_affine_conversion_happens_before_float32_narrowing(tmp_path: Path) -> None:
+    unsigned_path = tmp_path / "centered-u32.raw"
+    unsigned_path.write_bytes(struct.pack("<2I", 2**31, 2**31 + 1))
+    unsigned_record = CaptureRecord(
+        capture_id="centered-u32",
+        capture_path=unsigned_path,
+        emitter_id="device-a",
+        split_group_id=("session-1",),
+        sample_count=1,
+        sample_rate=1_000_000,
+        center_frequency=None,
+        encoding=IQEncoding("<u4", zero_point=2**31),
+    )
+    float_path = tmp_path / "scaled-float64.raw"
+    float_path.write_bytes(struct.pack("<2d", 1.0e300, -1.0e300))
+    float_record = CaptureRecord(
+        capture_id="scaled-float64",
+        capture_path=float_path,
+        emitter_id="device-a",
+        split_group_id=("session-2",),
+        sample_count=1,
+        sample_rate=1_000_000,
+        center_frequency=None,
+        encoding=IQEncoding("<f8", scale=1.0e-300),
+    )
+
+    unsigned_window = SignalCorpus([unsigned_record]).split(
+        window_length=1,
+        ratios=(1.0, 0.0, 0.0),
+        normalization="none",
+    ).train[0]
+    float_window = SignalCorpus([float_record]).split(
+        window_length=1,
+        ratios=(1.0, 0.0, 0.0),
+        normalization="none",
+    ).train[0]
+
+    assert torch.equal(unsigned_window.iq, torch.tensor([[0.0], [1.0]]))
+    assert torch.equal(float_window.iq, torch.tensor([[1.0], [-1.0]]))
