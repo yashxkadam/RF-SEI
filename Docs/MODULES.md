@@ -15,17 +15,23 @@ SEI turns recorded radio I/Q samples into safe, repeatable inputs for identifyin
 | I/Q sample | Two numbers describing one instant of a radio signal. `I` is the in-phase value and `Q` is the quadrature value. |
 | Capture | One labeled, continuous range of I/Q samples. A capture may occupy a whole file or part of a shared file. |
 | Emitter | The physical transmitter to identify. Its ID is the training label. |
-| Window | A fixed-length slice taken from a capture. Models will consume windows later. |
+| Window | A fixed-length slice taken from a capture. Models consume its `[2, L]` I/Q tensor. |
 | Split | The training, validation, or test portion of the data. |
 | Split group | Captures that must always stay together, such as every transmission from one physical burst or recording session. |
 | Corpus | The validated collection of capture descriptions before it is split into windows. |
 | Power normalization | Rescaling a window so signal amplitude differences do not dominate learning. |
+| Embedding | A unit-length 38-value vector produced from one I/Q window. It summarizes the learned RF fingerprint. |
+| Prototype | A unit-length representative embedding for one known physical emitter. |
+| Base emitter | An emitter used to train the encoder and the temporary cosine classifier. |
+| Enrolled emitter | An emitter added later from one or more labeled support windows without retraining the encoder. |
+| Open-set identification | Choosing a known emitter when its prototype is close enough, otherwise rejecting the signal as unknown. |
 
 ## Module map
 
 | Module | Purpose | Status |
 | --- | --- | --- |
 | `sei.signals` | Index, validate, split, lazily decode, window, normalize, and inspect labeled I/Q recordings. | Implemented |
+| `sei.model` | Train RF-fingerprint embeddings, maintain emitter prototypes, enroll new emitters, and perform open-set identification. | Implemented |
 
 Add future modules to this table and give each one a full section below. Do not document unfinished modules as if they exist.
 
@@ -296,7 +302,7 @@ Canonical SigMF and raw-IQ metadata should become separate loader files. Do not 
 - Canonical SigMF indexing is not implemented yet; the current GENESYS metadata is only SigMF-like.
 - Arbitrary raw IQ needs an explicit manifest because payload bytes alone do not contain labels, rates, or leakage groups.
 - Payload values are checked for NaN and infinity lazily per requested window, not by reading every byte during indexing.
-- Model, store, and experiment modules are intentionally outside the current signals module.
+- Modeling is implemented separately in `sei.model`; persistence, store, and experiment modules remain outside `sei.signals` and are not implemented here.
 
 ### Maintenance checklist
 
@@ -310,3 +316,283 @@ When changing `sei.signals`, update this section if any answer changes:
 - Did window, normalization, or tail behavior change?
 - Did a public class, function, command, file, or error contract change?
 - Was a new dataset loader added, and are its assumptions isolated from the core?
+
+---
+
+## `sei.model`
+
+### Purpose
+
+The model module provides one cohesive `EmitterModel` interface for the full RF-fingerprint lifecycle:
+
+1. Train a lightweight one-dimensional CNN on labeled base emitters.
+2. Convert I/Q windows into normalized 38-dimensional embeddings.
+3. Freeze the encoder after base training.
+4. Represent each known emitter with a normalized prototype.
+5. Enroll another emitter from a few labeled support windows without retraining.
+6. Find the nearest known prototype using cosine distance.
+7. Reject a signal as unknown when that distance exceeds a threshold fitted from known calibration data.
+
+CNN layers, training losses, prototype calculations, calibration, and threshold math are private. Callers should depend on the public values exported by `sei.model`, not on `sei.model._emitter`.
+
+### Public API
+
+```python
+from sei.model import (
+    EmitterModel,
+    EmitterModelState,
+    Identification,
+    ThresholdStatistics,
+    TrainingReport,
+)
+```
+
+| Public value | Responsibility |
+| --- | --- |
+| `EmitterModel` | Small interface for embedding, base training, enrollment, threshold fitting, identification, and state reconstruction. |
+| `TrainingReport` | Immutable per-epoch losses, component losses, gradient norms, validation losses, best epoch, and early-stopping outcome. |
+| `ThresholdStatistics` | Immutable record of the known-data distance distribution and resulting rejection threshold. |
+| `Identification` | Immutable known/unknown decision with predicted emitter, nearest emitter, distance, and threshold. |
+| `EmitterModelState` | Frozen, versioned in-memory container with defensive CPU tensor copies, prototypes, threshold state, configuration, and reproducibility metadata. Its tensor contents remain ordinary mutable PyTorch tensors. |
+
+The main methods and properties are:
+
+| Member | Behavior |
+| --- | --- |
+| `embed(signals)` | Returns one normalized embedding for `[2, L]`, or a normalized batch for `[B, 2, L]`. |
+| `fit_base(signals, labels, ...)` | Trains the base encoder once, restores the best checkpoint, freezes it, builds balanced base prototypes, and returns `TrainingReport`. |
+| `enroll(emitter_id, support_signals, calibrate=False)` | Adds one new prototype from any positive number of support signals without updating encoder weights. |
+| `fit_threshold(known_signals, known_labels, ...)` | Fits the rejection threshold using labeled known-emitter calibration samples only. |
+| `identify(signals)` | Returns one `Identification` for a single signal or a tuple in batch order. |
+| `state` | Returns a defensive, backend-portable `EmitterModelState`. |
+| `from_state(state, device="auto")` | Reconstructs an equivalent model on an available supported backend. |
+| `known_emitters` / `prototypes` | Returns emitter IDs in stable order and defensive CPU copies of their prototypes. |
+| `encoder_version` / `encoder_parameter_count` | Describes the implemented encoder layout and learned parameter count. |
+| `encoder_frozen` / `threshold_statistics` / `device` | Exposes the current lifecycle and resolved execution state. |
+
+### Signal and label contract
+
+Every model entry point validates its input before computation:
+
+- One signal is an exact `torch.float32` tensor shaped `[2, L]`.
+- A batch is shaped `[B, 2, L]`.
+- Channel 0 is I and channel 1 is Q, matching `SignalWindow.iq`.
+- `B` and `L` must be positive. The encoder accepts every non-empty signal length, including `L = 1`.
+- Values must be finite. NaN and infinity are rejected.
+- Physical-emitter IDs must be stable, non-boolean, hashable scalar values. Scalar PyTorch and NumPy labels are converted to their Python values.
+- Base training requires at least two distinct emitters and a matching label for every signal.
+
+`WindowDataset` returns `SignalWindow` records rather than `(tensor, label)` tuples. A small model batch can therefore be assembled explicitly:
+
+```python
+windows = [splits.train[index] for index in range(8)]
+signals = torch.stack([window.iq for window in windows])
+labels = [window.label for window in windows]
+```
+
+This keeps provenance in the signals layer and gives the model only its documented tensor and physical-label inputs.
+
+### Typical lifecycle
+
+```python
+from sei.model import EmitterModel
+
+model = EmitterModel(device="auto", seed=2026)
+
+report = model.fit_base(
+    base_signals,
+    base_emitter_ids,
+    validation_signals=validation_signals,
+    validation_labels=validation_emitter_ids,
+)
+
+# Five support windows are the normal protocol; one or more are accepted.
+model.enroll("new-device", support_signals, calibrate=True)
+
+# Fit this only after the final prototype set for the deployment is known.
+statistics = model.fit_threshold(
+    known_calibration_signals,
+    known_calibration_labels,
+    confidence=0.95,
+    scale=1.0,
+)
+
+decision = model.identify(query_signal)
+if decision.known:
+    emitter_id = decision.predicted_emitter
+else:
+    emitter_id = None
+```
+
+The lifecycle rules are deliberate:
+
+- Base training can run only once for a model instance.
+- Successful base training freezes every encoder parameter.
+- Enrollment changes prototypes only; it never changes encoder tensors.
+- Duplicate emitter IDs are rejected. Prototype correction is requested during initial enrollment rather than silently replacing an existing emitter.
+- Adding an emitter changes the minimum-distance distribution, so enrollment clears any previously fitted threshold.
+- Identification requires both known prototypes and a threshold fitted for the current prototype set.
+- A rejected sample still reports its nearest known emitter for auditing, while `predicted_emitter` is `None`.
+
+### Encoder and base training
+
+The feature encoder starts from the lightweight CNN described in the OFSCIL paper:
+
+| Stage | Shape behavior |
+| --- | --- |
+| I/Q stem | `Conv1d(2 -> 38, kernel=2)`, batch normalization, pooling, and ReLU. |
+| Detail extractor | Four `Conv1d(38 -> 38, kernel=3)` blocks with batch normalization, ReLU, and pooling. |
+| Tail | One final 38-channel convolution followed by batch normalization, ReLU, and adaptive average pooling. |
+| Output | Flattened 38-value vector with explicit unit normalization. |
+
+The encoder contains **22,268 learned scalar parameters**. The temporary bias-free cosine classifier adds `38 × number_of_base_emitters` parameters during training and is discarded afterward. For the paper's 60-base-emitter setting, the train-time total is 24,548 parameters, approximately 0.024 million.
+
+The three independently configurable training objectives are:
+
+- Angular objective: a normalized cosine classifier with an adaptive angular margin encourages separation between base emitters.
+- Prototype objective: a hardest-negative cosine margin pulls embeddings toward their class prototype and away from other prototypes.
+- Augmentation objective: embedding consistency under power-scaled Gaussian I/Q noise encourages robustness.
+
+Their constructor weights are `angular_weight=1.0`, `prototype_weight=0.25`, and `augmentation_weight=0.1`. A zero weight disables that objective, but at least one objective must remain enabled. Angular adaptivity is restricted to `[0, 1]`, angular margin to `[0, pi]` radians, and their product to at most `1`; these bounds keep the adaptive target angle monotone. If augmentation is the only enabled objective, its noise standard deviation must be positive so the consistency target is not an identity operation. Margins, cosine scale, augmentation noise, representative count, and prototype-calibration strength and temperature are configurable directly on `EmitterModel`; there is no factory or configuration registry.
+
+`fit_base` uses Adam with configurable epoch count, batch size, learning rate, weight decay, gradient clipping, patience, and minimum improvement. Validation data controls early stopping when supplied; otherwise training loss does. The returned `TrainingReport` records the resulting epoch metrics and early-stopping outcome. The best finite encoder checkpoint is restored before freezing. A failed training attempt is transactional: encoder tensors, batch-normalization buffers, mode, gradient flags, prototypes, and threshold state are restored before the error is propagated.
+
+### Prototype lifecycle
+
+After base training, each class first gets a center from all of its normalized embeddings. Its samples are ranked by cosine distance to that center. The nearest representative samples are averaged and normalized to form the stored prototype.
+
+The representative count is balanced across all base emitters. It is the smaller of `representative_shots` (five by default) and the smallest available base-class count. A class with many training windows therefore does not get a more statistically advantaged prototype than a smaller class.
+
+`enroll` embeds all supplied support signals with the frozen encoder, averages the embeddings, normalizes the result, and appends it under the new physical-emitter ID. The usual protocol is five-shot; one-shot and every other positive support count follow the same API.
+
+With `calibrate=True`, a new prototype is softly corrected toward similar base prototypes using temperature-scaled cosine weights and the configured calibration strength. The result is normalized again. This is optional and changes neither existing prototypes nor the encoder.
+
+### Open-set recognition
+
+Identification computes:
+
+```text
+distance = min over known emitters of (1 - cosine(query_embedding, prototype))
+```
+
+Cosine distance is clamped to its valid `[0, 2]` range. `fit_threshold` calculates minimum distances for labeled known calibration samples, fits their mean and population standard deviation, applies the requested normal-distribution confidence quantile and scale, and clamps the resulting threshold to `[0, 2]`.
+
+Calibration labels are required and every label must already be represented by a prototype. This prevents accidentally fitting the boundary with labeled unknown emitters. The decision is known when the nearest distance is at or below the threshold, and unknown otherwise.
+
+Unknown clustering is intentionally not part of `EmitterModel`. A caller may collect rejected embeddings and cluster them independently without mutating identification behavior or model state.
+
+### Numerical behavior
+
+- Embeddings and prototypes are explicitly normalized before cosine operations.
+- Similarities and distances are clamped before angle or boundary calculations.
+- Normalization rescales values before computing norms to avoid float32 overflow.
+- Zero or degenerate feature vectors and degenerate class means use a deterministic unit-vector fallback, so they never create NaN or zero-norm model state. A silent raw I/Q input need not reach this fallback after batch normalization has learned running statistics and affine offsets.
+- Training rejects non-finite losses, gradients, and encoder state and restores the pre-training model.
+- Gradient clipping is enabled by default.
+- A one-sample or zero-variance threshold calibration remains finite because population standard deviation is used.
+
+These protections preserve the tensor contract; they do not imply that a silent or otherwise information-free signal contains a useful RF fingerprint.
+
+### State and reconstruction
+
+`model.state` exposes everything required to reconstruct the model's behavior:
+
+- State schema and encoder-layout versions.
+- Encoder parameters and batch-normalization buffers.
+- Whether the encoder is frozen.
+- Ordered base-emitter IDs and every known normalized prototype.
+- Current threshold statistics, when fitted.
+- Every objective, margin, augmentation, representative, and calibration setting.
+- Seed, deterministic setting, requested device, and resolved device.
+
+All returned tensors are defensive CPU copies, although callers can still mutate the tensors inside their snapshot without affecting the live model. `EmitterModel.from_state(...)` applies strict staged validation of field names, versions, tensor shapes, dtypes, finite values, prototype norms, emitter ordering, and lifecycle consistency while reconstructing the model. A device argument selects where the reconstructed encoder will run; the device recorded in the state is reproducibility metadata, not a requirement that restoration use the same hardware.
+
+Fit-time controls such as epoch count, batch size, optimizer settings, patience, and minimum improvement govern a training run but are not stored in deployable model state. The state reconstructs deployed embedding, prototype, threshold, and identification behavior; it is not a recipe for replaying the original training procedure.
+
+This is an in-memory state contract, not filesystem persistence. The model module does not read or write checkpoints, stores, experiment results, or dataset files.
+
+### Device and reproducibility behavior
+
+Supported backends are CPU, CUDA, and Apple MPS:
+
+- `device="auto"` selects CUDA when available, then MPS, then CPU.
+- Explicit values such as `"cpu"`, `"cuda"`, `"cuda:1"`, and `"mps"` are accepted when available.
+- Requesting an unavailable or unsupported backend fails clearly.
+- No model path, tensor state, or device decision is hard-coded for macOS. CPU state copies allow a model to move between a Mac development machine and a Windows/NVIDIA deployment through `from_state`.
+- Random permutations and augmentation noise use model-owned generators rather than resetting the application's global random streams.
+- CUDA determinism flags are scoped to CUDA training and restored afterward.
+
+The same seed and configuration reproduce CPU training in the test suite. Exact floating-point equality across different device families is not promised because PyTorch kernels and numerical behavior differ by backend. The current development machine can execute CPU and inspect the CUDA/MPS paths, but an NVIDIA-backed test runner is still required to exercise CUDA kernels before deployment.
+
+### Differences from the paper
+
+The paper is architectural guidance, not an exact software specification. The implementation deliberately differs or fills gaps in these places:
+
+- Convolutions preserve length and pooling uses ceiling behavior because the paper does not specify padding and the public contract accepts every non-empty length.
+- Every embedding, mean, calibrated prototype, and fallback is explicitly normalized.
+- The adaptive angular target caps its modified angle at `pi` and never lets the margin increase the original target cosine. This extends the paper's raw angular formula so extremely hard samples cannot be rewarded after cosine reverses direction beyond `pi`.
+- The prototype training objective uses detached global class means refreshed once per epoch. This keeps the objective active even when a small minibatch contains one class and resolves the paper's iteration-versus-epoch ambiguity.
+- The augmentation objective uses deterministic Gaussian-noise embedding consistency. The paper's mixed auxiliary-class labels and sampling details are underspecified.
+- Enrollment calibration implements the paper's first base-to-new correction stage. Its simultaneous new-to-new stage does not match the one-emitter-at-a-time interface and is omitted.
+- One-shot enrollment treats the one support embedding as its prototype.
+- Threshold fitting defines population-standard-deviation, degenerate-data, clamping, and invalidation behavior that the paper leaves unspecified.
+- Unknown clustering is kept separate rather than coupling it to basic identification.
+
+### Model-related files
+
+| File | Responsibility |
+| --- | --- |
+| `sei/model/__init__.py` | The complete public model API. |
+| `sei/model/_emitter.py` | Private CNN, losses, prototype math, thresholding, state validation, and the `EmitterModel` implementation. |
+| `tests/test_model.py` | Fast public-behavior and signals-integration tests using small synthetic batches and temporary capture files. |
+
+No dataset file is read or modified by the model implementation. The integration test reaches the model through the public `sei.signals` records, split, windows, and normalization behavior.
+
+### Test coverage
+
+The model tests cover:
+
+- Single and batched encoder shapes and normalized embeddings.
+- Silent, shortest-length, and very large finite input stability.
+- Finite objective losses, gradients, and validation-driven early stopping.
+- Independently configured angular, prototype, and augmentation objectives.
+- Balanced representative base prototypes.
+- Five-shot and one-shot enrollment with an unchanged frozen encoder.
+- Optional prototype calibration.
+- Threshold invalidation after enrollment and known-only threshold fitting.
+- Known and unknown identification decisions.
+- Complete portable model-state reconstruction and invalid-state rejection.
+- Seed reproducibility, application RNG isolation, and failed-training rollback.
+- Integration with a small batch of `SignalWindow.iq` tensors.
+
+Run the focused and complete suites with:
+
+```bash
+uv run pytest tests/test_model.py -q
+uv run pytest -q
+```
+
+The tests deliberately use small CPU batches and do not train on the complete GENESYS dataset. Accelerator-specific execution should be added to CI on the corresponding hardware rather than making the fast unit suite depend on the developer's available backend.
+
+### Current boundaries
+
+- The model operates on already prepared I/Q tensors. It does not decode files, choose leakage-safe splits, or normalize source windows; those responsibilities belong to `sei.signals`.
+- Base training is intentionally one-time. Adding new emitters updates prototypes, not the encoder or cosine training classifier.
+- Calibration is available while enrolling a new emitter; there is no general API for silently replacing or recalculating an existing prototype.
+- Threshold fitting is supervised known-data calibration, not unknown-data tuning.
+- Unknown discovery or clustering, filesystem persistence, stores, experiment tracking, complete-dataset training, and distributed training are not implemented.
+
+### Maintenance checklist
+
+When changing `sei.model`, update this section if any answer changes:
+
+- What tensor shapes, dtypes, lengths, and label types are accepted?
+- Does base training still freeze the best encoder checkpoint and build balanced prototypes?
+- Which training objectives exist, and what happens when each weight is zero?
+- Can enrollment or calibration change encoder weights or existing prototypes?
+- Which operations invalidate the rejection threshold?
+- What exactly distinguishes `predicted_emitter` from `nearest_emitter` for unknown samples?
+- Does state reconstruction validate and preserve every behavior-affecting value?
+- Can CPU-produced state reconstruct on CUDA or MPS without device-specific tensors?
+- Did a public class, method, property, result field, version, or default change?
+- Did any new behavior cross into signals, persistence, clustering, stores, or experiments?
