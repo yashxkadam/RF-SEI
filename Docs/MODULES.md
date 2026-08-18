@@ -33,6 +33,7 @@ SEI turns recorded radio I/Q samples into safe, repeatable inputs for identifyin
 | `sei.signals` | Index, validate, split, lazily decode, window, normalize, and inspect labeled I/Q recordings. | Implemented |
 | `sei.model` | Train RF-fingerprint embeddings, maintain emitter prototypes, enroll new emitters, and perform open-set identification. | Implemented |
 | `sei.store` | Persist versioned model state, physical emitters, enrollment history, and known or unknown observations in SQLite. | Implemented |
+| `sei.experiments` | Plan and run reproducible base, incremental, and open-set evaluations, then emit lightweight research artifacts. | Implemented |
 
 Add future modules to this table and give each one a full section below. Do not document unfinished modules as if they exist.
 
@@ -671,3 +672,124 @@ Known enrollments and known identifications update emitter seen bounds. Known id
 | `tests/test_store.py` | Public behavioral tests using real temporary SQLite databases and reopen cycles. |
 
 The tests cover emitter reopen, exact tensor/state restoration, immutable model versions, changed re-enrollment versions, known and unknown history, out-of-order timestamps, encoder/prototype/threshold compatibility, no prototype mutation by identification, raw-I/Q rejection, safe-ID rejection, schema versions, corruption checks, identity-bound checksums, and late-write transaction rollback.
+
+---
+
+## `sei.experiments`
+
+### Purpose and ownership
+
+The experiments module is the small orchestration layer around the public `sei.signals` and `sei.model` interfaces. It assigns disjoint emitter roles, trains and calibrates one `EmitterModel`, runs the initial open-set evaluation, enrolls incremental emitters one session at a time, and evaluates after every session.
+
+It owns experiment protocol and reporting. It does not split, window, normalize, or decode signals; implement embeddings, prototypes, enrollment, or thresholds; or persist operational state through `sei.store`.
+
+### Public interface
+
+| Name | Responsibility |
+| --- | --- |
+| `ExperimentConfig` | Effective emitter counts, seed, device and determinism settings, base-training controls, threshold controls, and enrollment-calibration choice. |
+| `ExperimentPlan` | Disjoint base, incremental, and unknown emitter assignments. Incremental tuple order is session order. `from_emitters(...)` produces the seeded plan, and `support_samples(...)` selects a session's five shots. |
+| `ExperimentMetrics` | Metrics and the labeled confusion matrix for one evaluation stage. `from_predictions(...)` is also usable independently. |
+| `EvaluationResult` | One pre-enrollment or post-session evaluation, including known/old/new emitter sets, sample provenance, threshold statistics, and metrics. |
+| `RunResult` | Complete in-memory run, effective configuration and plan, public model metadata, training report, evaluations, JSON serialization, and concise final summary. |
+| `ExperimentError` | Clear protocol, plan, sample-availability, overlap, prediction, and artifact errors. |
+| `run_experiment(...)` | Executes the complete lifecycle and optionally publishes JSON research artifacts. |
+
+A minimal generated-plan run is:
+
+```python
+from sei.experiments import ExperimentConfig, run_experiment
+
+result = run_experiment(
+    splits,
+    ExperimentConfig(
+        base_emitter_count=2,
+        incremental_emitter_count=1,
+        unknown_emitter_count=1,
+        seed=7,
+    ),
+    artifact_dir="artifacts/run-007",
+)
+```
+
+Pass an `ExperimentPlan` through `plan=` when emitter roles must be explicit. Its seed and role counts must match the configuration, and its roles must cover exactly the emitters represented by the supplied splits.
+
+### Lifecycle
+
+For one call to `run_experiment(...)`:
+
+1. Materialize the public train, validation, and test windows and reject physical source-range overlap from train or validation into test.
+2. Generate a seeded plan or validate the caller's explicit plan. Base, incremental, and unknown roles must be disjoint, and the literal emitter ID `UNKNOWN` is reserved for open-set output.
+3. Train the base model from base-emitter training windows, using base-emitter validation windows for the model's public validation contract.
+4. Fit the initial open-set threshold from base-emitter validation windows.
+5. Evaluate all test windows before enrollment.
+6. For each incremental emitter in plan order, deterministically choose exactly five non-test-overlapping support windows from the training split and enroll them into the same model instance.
+7. Refit the threshold from validation windows for every currently known emitter, then evaluate all test windows again.
+8. Return the complete in-memory result and, when requested, publish its research artifacts.
+
+Test emitter IDs are used only for exhaustive role planning or validation and for evaluation scoring. Test windows and labels are never supplied to base training, enrollment, or threshold calibration. Unknown-role emitters are never trained, enrolled, or included in calibration. Reusing one model preserves every previously known emitter while sessions append new prototypes.
+
+Every incremental emitter needs at least five eligible training windows and a validation window for post-enrollment recalibration. The runner rejects any train/test source overlap before planning. The standalone `ExperimentPlan.support_samples(...)` method also filters overlapping candidates before it checks shot availability.
+
+### Determinism and reproducibility
+
+`ExperimentConfig.seed` controls both role assignment and support-shot sampling. With the same emitter set, split contents, configuration, and execution environment, the generated plan and selected support references repeat. An explicit plan must use the same integer seed as its configuration.
+
+The result records the effective configuration, requested and resolved model device, determinism setting, model seed, public model configuration, and encoder version. This captures the public inputs needed to audit a run without reading private model state.
+
+### Metrics
+
+Each evaluation reports:
+
+- Known-emitter identification accuracy: exact emitter matches among samples whose true emitter is currently known.
+- Unknown detection accuracy, precision, recall, and F1: binary detection scores with unknown as the positive class.
+- Overall accuracy: exact known-emitter matches plus correct unknown rejections over all samples.
+- Old-emitter accuracy and newly enrolled-emitter accuracy for the current session.
+- Harmonic accuracy: `2 * old_accuracy * new_accuracy / (old_accuracy + new_accuracy)`.
+- A confusion matrix whose ordered rows are actual labels and columns are predicted labels. Currently known emitter labels are followed by `UNKNOWN`.
+
+An accuracy for an empty sample group is `None`. Precision or recall with a zero denominator is `None`, and F1 is `None` when either input is undefined. Harmonic accuracy is `None` when either old or new group is empty, and `0.0` when both populated component accuracies are zero. An empty evaluation has `None` overall and unknown-detection accuracy rather than inventing a score.
+
+### Research artifacts
+
+Passing `artifact_dir=` publishes one new directory containing:
+
+| File | Contents |
+| --- | --- |
+| `result.json` | `RunResult.to_dict()`: effective configuration and seed, emitter roles and sessions, model reproducibility metadata, training report, per-stage sample provenance, threshold statistics, metrics, and confusion matrices. |
+| `summary.json` | `RunResult.summary`: seed, completed-session count, final known emitters, and final metrics. |
+
+Both files are fully written and synchronized in a sibling temporary directory before that directory is renamed into place. A reader therefore sees either no run or the complete run, not half of one. An existing target directory is never overwritten. Artifacts contain references to source windows, not raw I/Q tensors.
+
+Results currently remain in memory and research artifacts are written directly. Integration with `sei.store` is intentionally deferred; when needed, it must use only that module's public interface rather than adding SQL or persistence behavior here.
+
+### Experiment-related files and tests
+
+| File | Responsibility |
+| --- | --- |
+| `sei/experiments/__init__.py` | Public values, deterministic planning, lifecycle runner, metrics, serialization, and artifact publication. |
+| `tests/test_experiments.py` | Public behavioral tests with real synthetic `SignalSplits` and a tiny real `EmitterModel`. |
+
+The normal tests cover seeded and explicit plans, disjoint roles, five-shot selection, insufficient and overlapping support, partition leakage, metrics and confusion matrices, empty metric groups, sequential enrollment, threshold recalibration, public result metadata, and artifact reproducibility and non-overwrite behavior.
+
+The same test file contains an opt-in real GENESYS UAV smoke path. Set `SEI_UAV_SMOKE_ROOT` to the hovering-dataset directory and select `test_capped_real_uav_experiment_smoke` explicitly. It symlinks a tiny capped subset into a temporary corpus, uses two base emitters, one five-shot incremental emitter, one unknown emitter, and minimal training; it has no accuracy assertion and is skipped during normal test runs.
+
+### Current boundaries
+
+- The runner accepts already-created `SignalSplits`; all dataset-specific loading and signal preparation stay in `sei.signals`.
+- Role counts intentionally cover the complete emitter set represented by the splits. Selecting a smaller emitter subset is a caller-side dataset-capping operation.
+- Training, embedding, enrollment, prototype, identification, and threshold math stay in `EmitterModel`.
+- Each incremental emitter is enrolled once per plan, sequentially, with exactly five support windows.
+- The runner emits research JSON but does not save model state or encounter history.
+
+### Maintenance checklist
+
+When changing experiments, ask:
+
+- Can any training, support, enrollment, validation, or calibration path receive test labels, test signals, or source-overlapping samples?
+- Are role assignment, session order, and support selection deterministic for a fixed seed?
+- Are roles still disjoint and exhaustive, with `UNKNOWN` reserved?
+- Does every session preserve old emitters, recalibrate from non-test data, and evaluate afterward?
+- Do metric edge cases return the documented `None` or zero values?
+- Do `result.json` and `summary.json` still reproduce their in-memory values and publish as one atomic, non-overwriting run directory?
+- Has any responsibility drifted into signals, model internals, SQL, or store implementation details?
