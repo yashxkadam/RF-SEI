@@ -1,0 +1,24 @@
+[project]
+name = "sei"
+version = "0.1.0"
+description = "Signal-emitter identification pipelines"
+requires-python = ">=3.11"
+dependencies = [
+    "matplotlib>=3.9,<4",
+    "numpy>=2.0,<3",
+    "torch>=2.5,<3",
+]
+
+[project.scripts]
+sei-signals = "sei.signals.__main__:main"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = ["pytest>=8.3"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
