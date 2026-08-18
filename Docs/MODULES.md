@@ -32,6 +32,7 @@ SEI turns recorded radio I/Q samples into safe, repeatable inputs for identifyin
 | --- | --- | --- |
 | `sei.signals` | Index, validate, split, lazily decode, window, normalize, and inspect labeled I/Q recordings. | Implemented |
 | `sei.model` | Train RF-fingerprint embeddings, maintain emitter prototypes, enroll new emitters, and perform open-set identification. | Implemented |
+| `sei.store` | Persist versioned model state, physical emitters, enrollment history, and known or unknown observations in SQLite. | Implemented |
 
 Add future modules to this table and give each one a full section below. Do not document unfinished modules as if they exist.
 
@@ -302,7 +303,7 @@ Canonical SigMF and raw-IQ metadata should become separate loader files. Do not 
 - Canonical SigMF indexing is not implemented yet; the current GENESYS metadata is only SigMF-like.
 - Arbitrary raw IQ needs an explicit manifest because payload bytes alone do not contain labels, rates, or leakage groups.
 - Payload values are checked for NaN and infinity lazily per requested window, not by reading every byte during indexing.
-- Modeling is implemented separately in `sei.model`; persistence, store, and experiment modules remain outside `sei.signals` and are not implemented here.
+- Modeling, persistence, and experiment orchestration remain outside `sei.signals`; model state and observation history are persisted separately by `sei.store`.
 
 ### Maintenance checklist
 
@@ -580,7 +581,7 @@ The tests deliberately use small CPU batches and do not train on the complete GE
 - Base training is intentionally one-time. Adding new emitters updates prototypes, not the encoder or cosine training classifier.
 - Calibration is available while enrolling a new emitter; there is no general API for silently replacing or recalculating an existing prototype.
 - Threshold fitting is supervised known-data calibration, not unknown-data tuning.
-- Unknown discovery or clustering, filesystem persistence, stores, experiment tracking, complete-dataset training, and distributed training are not implemented.
+- Unknown discovery or clustering, experiment tracking, complete-dataset training, and distributed training are not implemented by the model. Filesystem persistence and observation history belong to `sei.store`.
 
 ### Maintenance checklist
 
@@ -596,3 +597,77 @@ When changing `sei.model`, update this section if any answer changes:
 - Can CPU-produced state reconstruct on CUDA or MPS without device-specific tensors?
 - Did a public class, method, property, result field, version, or default change?
 - Did any new behavior cross into signals, persistence, clustering, stores, or experiments?
+
+---
+
+## `sei.store`
+
+### Purpose and ownership
+
+The store is a small SQLite persistence boundary around the public `sei.model` state contract. It validates, saves, restores, and queries state and history. It does not train encoders, calculate prototypes, fit thresholds, classify signals, or read private model fields.
+
+`EmitterModel.state` is the authoritative value to save, and `EmitterModel.from_state(...)` remains the authoritative semantic validator during both writes and restores. Identifications never change model snapshots or prototypes.
+
+### Public interface
+
+Open a database with `SQLiteStore.open(path)` and release its connection with `close()`.
+
+| Method | Behavior |
+| --- | --- |
+| `upsert_emitter(emitter_id, metadata=...)` | Creates a physical emitter or replaces supplied JSON metadata. Omitting metadata preserves an existing value. |
+| `get_emitter(emitter_id)` / `list_emitters()` | Returns emitter metadata and UTC first/last-seen bounds. |
+| `save_model_state(model_version, state)` | Atomically inserts one immutable caller-versioned `EmitterModelState`. Existing versions conflict rather than being replaced. |
+| `load_model_state(model_version)` / `list_model_states()` | Restores one exact public state or lists stored version names. |
+| `record_enrollment(...)` | Verifies the supplied encoder and prototype against a saved model snapshot, then appends the next per-emitter prototype version and provenance. |
+| `record_identification(...)` | Verifies a public `Identification` against the saved model and records a known or unknown observation. |
+| `get_emitter_history(emitter_id)` | Returns the emitter, immutable enrollment versions, and known identification records. |
+| `list_unknown_observations()` | Returns rejected observations chronologically without marking their nearest emitter as seen. |
+
+The public immutable result values are `Emitter`, `Enrollment`, `IdentificationRecord`, and `EmitterHistory`. Store failures derive from `StoreError`; conflict, compatibility, validation, corruption, missing-record, and unsupported-schema cases have focused subclasses.
+
+Safe persisted emitter IDs are strings, integers, finite floats, bytes, and recursive tuples of those values. Tagged JSON preserves their Python types. Numeric lookup keys use exact integer ratios so Python-equal IDs such as `1` and `1.0` denote one physical emitter. Arbitrary custom hashable objects are rejected rather than serialized with pickle.
+
+### SQLite schema
+
+Schema version 1 is recorded in `PRAGMA user_version`. A version-zero file must be empty before initialization; an unknown version or a current version missing required tables is rejected. Initial schema creation and version assignment are one transaction.
+
+| Table | Responsibility |
+| --- | --- |
+| `emitters` | Canonical physical ID, typed ID JSON, metadata JSON, and first/last-seen UTC microseconds. |
+| `model_states` | Immutable model version, model-state schema, encoder version, frozen flag, expected prototype count, ordered base IDs, configuration, reproducibility data, and optional threshold state. |
+| `encoder_tensors` | Ordered named encoder parameters and buffers for each model version. |
+| `model_prototypes` | Ordered prototype snapshot for every emitter in a model, constrained to that model's encoder version. |
+| `prototype_versions` | Immutable per-emitter prototype versions tied to their source model and encoder. |
+| `enrollments` | Enrollment timestamp and provenance for each prototype version. |
+| `identifications` | Known/unknown decision, model and encoder version, distance, threshold, emitter references, timestamp, and provenance. |
+
+Foreign keys are enabled on every connection. Opening a versioned store verifies the table kinds, exact column layout, required primary/unique/foreign-key declarations, and existing foreign-key relationships. Model saves, enrollment/version writes, identification/seen-bound writes, and initial schema creation are atomic. Seen bounds use the minimum and maximum stored UTC timestamps, so late-arriving observations do not reverse them. Invalid or half-populated seen bounds are rejected. Unknown observations do not update the merely nearest known emitter, and an emitter's aggregate history is read from one SQLite snapshot.
+
+### Serialization and integrity
+
+Metadata and model scalar fields use finite JSON. Observation provenance is deliberately narrower: nested mappings with string keys and scalar JSON leaves only. Arrays, tensors, byte payloads, and arbitrary objects are rejected; callers persist capture identifiers and source ranges rather than I/Q samples, and the history schema has no raw-signal column.
+
+Tensors use a non-executable numerical format:
+
+- Explicit whitelisted dtype and shape.
+- Contiguous, little-endian raw bytes.
+- SHA-256 bound to the tensor bytes and semantic identity, including model/encoder version plus tensor name or emitter/version position.
+- Exact byte-length, dtype, shape, checksum, and public model-state validation on restore.
+
+The store never uses `pickle`, `torch.save`, `torch.load`, or arbitrary-object NumPy arrays. Corrupt JSON, identity mappings, encoder/prototype bindings, missing or extra prototype rows, tensor metadata, checksums, malformed schemas, and unsupported model state are rejected explicitly.
+
+### Prototype and encounter lifecycle
+
+A saved model version is append-only. Enrollment is also append-only: each successful call allocates the next prototype version, even for the same physical emitter, and historical tensors remain queryable. A genuinely changed re-enrollment is represented by saving the model-owned replacement prototype under a new model version and recording enrollment against that snapshot. The current model API does not silently replace an already-known prototype, and the store does not add such behavior.
+
+Known enrollments and known identifications update emitter seen bounds. Known identification history is attached to the predicted emitter. Unknown identification history is queried separately and retains the nearest known emitter only as audit context.
+
+### Store-related files and tests
+
+| File | Responsibility |
+| --- | --- |
+| `sei/store/__init__.py` | Small public export surface. |
+| `sei/store/_sqlite.py` | SQLite schema, transactions, validation, safe codecs, restoration, and queries. |
+| `tests/test_store.py` | Public behavioral tests using real temporary SQLite databases and reopen cycles. |
+
+The tests cover emitter reopen, exact tensor/state restoration, immutable model versions, changed re-enrollment versions, known and unknown history, out-of-order timestamps, encoder/prototype/threshold compatibility, no prototype mutation by identification, raw-I/Q rejection, safe-ID rejection, schema versions, corruption checks, identity-bound checksums, and late-write transaction rollback.
