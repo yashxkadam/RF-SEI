@@ -1,0 +1,39 @@
+schema_version = 1
+run_prefix = "hovering-smoke"
+limitations = [
+  "Capped to one capture from three leakage groups per emitter.",
+  "One CPU training epoch; smoke validation only.",
+  "Accuracy is descriptive and not a publication-level estimate.",
+]
+
+[dataset]
+name = "GENESYS Hovering UAV"
+version = "UAV-SigMF-float16"
+loader = "sei.signals:load_genesys_hovering"
+root = "data/hovering/UAV-Sigmf-float16"
+
+[roles]
+base = ["m1001", "m1005"]
+incremental = ["m1007"]
+unknown = ["m1009"]
+
+[subset]
+groups_per_emitter = 3
+captures_per_group = 1
+windows_per_capture = 6
+
+[signals]
+window_length = 2048
+stride = 2048
+ratios = [0.3333333333333333, 0.3333333333333333, 0.3333333333333333]
+normalization = "unit_power"
+
+[experiment]
+seed = 37
+device = "cpu"
+deterministic = true
+epochs = 1
+batch_size = 12
+
+[output]
+root = "artifacts/e2e"

@@ -354,7 +354,7 @@ The model module provides one cohesive `EmitterModel` interface for the full RF-
 4. Represent each known emitter with a normalized prototype.
 5. Enroll another emitter from a few labeled support windows without retraining.
 6. Find the nearest known prototype using cosine distance.
-7. Reject a signal as unknown when that distance exceeds a threshold fitted from known calibration data.
+7. Accept a signal as known only when that distance is strictly below a threshold fitted from known calibration data; equality is unknown.
 
 CNN layers, training losses, prototype calculations, calibration, and threshold math are private. Callers should depend on the public values exported by `sei.model`, not on `sei.model._emitter`.
 
@@ -365,8 +365,10 @@ from sei.model import (
     EmitterModel,
     EmitterModelState,
     Identification,
+    MetaTrainingReport,
     ThresholdStatistics,
     TrainingReport,
+    UnknownClustering,
 )
 ```
 
@@ -374,8 +376,10 @@ from sei.model import (
 | --- | --- |
 | `EmitterModel` | Small interface for embedding, base training, enrollment, threshold fitting, identification, and state reconstruction. |
 | `TrainingReport` | Immutable per-epoch losses, component losses, gradient norms, validation losses, best epoch, and early-stopping outcome. |
+| `MetaTrainingReport` | Immutable episodic known-query, new-query, optional unknown-margin, prototype-separation, and gradient diagnostics. |
 | `ThresholdStatistics` | Immutable record of the known-data distance distribution and resulting rejection threshold. |
 | `Identification` | Immutable known/unknown decision with predicted emitter, nearest emitter, distance, and threshold. |
+| `UnknownClustering` | Immutable assignments, normalized centers, convergence data, and selected novel-cluster count for rejected embeddings. |
 | `EmitterModelState` | Frozen, versioned in-memory container with defensive CPU tensor copies, prototypes, threshold state, configuration, and reproducibility metadata. Its tensor contents remain ordinary mutable PyTorch tensors. |
 
 The main methods and properties are:
@@ -384,14 +388,16 @@ The main methods and properties are:
 | --- | --- |
 | `embed(signals)` | Returns one normalized embedding for `[2, L]`, or a normalized batch for `[B, 2, L]`. |
 | `fit_base(signals, labels, ...)` | Trains the base encoder once, restores the best checkpoint, freezes it, builds balanced base prototypes, and returns `TrainingReport`. |
-| `enroll(emitter_id, support_signals, calibrate=False)` | Adds one new prototype from any positive number of support signals without updating encoder weights. |
+| `meta_train(base_signals, base_labels, episodes, ...)` | Starts from the base-pretrained encoder, trains over temporary base-only episodes, rebuilds base prototypes, and refreezes the encoder and optional calibrator. |
+| `enroll(emitter_id, support_signals, calibrate=False)` / `enroll({id: supports, ...})` | Atomically adds one or several new prototypes from positive support sets without updating encoder weights. |
 | `fit_threshold(known_signals, known_labels, ...)` | Fits the rejection threshold using labeled known-emitter calibration samples only. |
 | `identify(signals)` | Returns one `Identification` for a single signal or a tuple in batch order. |
+| `cluster_unknown(unknown_embeddings, known_embeddings=..., known_labels=..., ...)` | Runs independent cosine semi-supervised clustering over embeddings already rejected by `identify`; it never predicts or enrolls. |
 | `state` | Returns a defensive, backend-portable `EmitterModelState`. |
 | `from_state(state, device="auto")` | Reconstructs an equivalent model on an available supported backend. |
 | `known_emitters` / `prototypes` | Returns emitter IDs in stable order and defensive CPU copies of their prototypes. |
 | `encoder_version` / `encoder_parameter_count` | Describes the implemented encoder layout and learned parameter count. |
-| `encoder_frozen` / `threshold_statistics` / `device` | Exposes the current lifecycle and resolved execution state. |
+| `encoder_frozen` / `meta_calibrator_frozen` / `threshold_statistics` / `device` | Exposes the current lifecycle and resolved execution state. |
 
 ### Signal and label contract
 
@@ -429,8 +435,14 @@ report = model.fit_base(
     validation_labels=validation_emitter_ids,
 )
 
-# Five support windows are the normal protocol; one or more are accepted.
-model.enroll("new-device", support_signals, calibrate=True)
+# Five support windows per emitter are normal; one or more are accepted.
+model.enroll(
+    {
+        "new-device-c": support_signals_c,
+        "new-device-d": support_signals_d,
+    },
+    calibrate=True,
+)
 
 # Fit this only after the final prototype set for the deployment is known.
 statistics = model.fit_threshold(
@@ -451,8 +463,10 @@ The lifecycle rules are deliberate:
 
 - Base training can run only once for a model instance.
 - Successful base training freezes every encoder parameter.
+- Optional meta-training must run after base training and before real enrollment. Its roles and prototypes are temporary, and the encoder is frozen again afterward.
 - Enrollment changes prototypes only; it never changes encoder tensors.
-- Duplicate emitter IDs are rejected. Prototype correction is requested during initial enrollment rather than silently replacing an existing emitter.
+- A multi-emitter enrollment validates and embeds every class before committing any prototype. Duplicate or invalid IDs and invalid support tensors leave the whole session, threshold, encoder, and calibrator untouched.
+- When learned calibration is enabled, meta-training must train and freeze it before real enrollment.
 - Adding an emitter changes the minimum-distance distribution, so enrollment clears any previously fitted threshold.
 - Identification requires both known prototypes and a threshold fitted for the current prototype set.
 - A rejected sample still reports its nearest known emitter for auditing, while `predicted_emitter` is `None`.
@@ -470,15 +484,28 @@ The feature encoder starts from the lightweight CNN described in the OFSCIL pape
 
 The encoder contains **22,268 learned scalar parameters**. The temporary bias-free cosine classifier adds `38 × number_of_base_emitters` parameters during training and is discarded afterward. For the paper's 60-base-emitter setting, the train-time total is 24,548 parameters, approximately 0.024 million.
 
-The three independently configurable training objectives are:
+The base-training objectives are independently configurable:
 
 - Angular objective: a normalized cosine classifier with an adaptive angular margin encourages separation between base emitters.
 - Prototype objective: a hardest-negative cosine margin pulls embeddings toward their class prototype and away from other prototypes.
-- Augmentation objective: embedding consistency under power-scaled Gaussian I/Q noise encourages robustness.
+- Augmentation objective: one explicit mode is selected: `none`, the historical `noise_consistency`, or `ofscil_class`.
 
-Their constructor weights are `angular_weight=1.0`, `prototype_weight=0.25`, and `augmentation_weight=0.1`. A zero weight disables that objective, but at least one objective must remain enabled. Angular adaptivity is restricted to `[0, 1]`, angular margin to `[0, pi]` radians, and their product to at most `1`; these bounds keep the adaptive target angle monotone. If augmentation is the only enabled objective, its noise standard deviation must be positive so the consistency target is not an identity operation. Margins, cosine scale, augmentation noise, representative count, and prototype-calibration strength and temperature are configurable directly on `EmitterModel`; there is no factory or configuration registry.
+`ofscil_class` implements the paper's signal equation exactly:
+
+```text
+x_aug = alpha * (x_a + noise) + (1 - alpha) * x_b
+noise ~ Normal(0, noise_variance)
+```
+
+It pairs different labels when the minibatch permits, applies a configured probability, and uses a configured hard `source_a` or `source_b` target. The paper calls the result auxiliary new-category data but never defines its target label, pairing mechanics, alpha/noise values, or probability. The hard source-label strategy is therefore an explicit implementation assumption, not ordinary soft-label MixUp.
+
+Their constructor weights are `angular_weight=1.0`, `prototype_weight=0.25`, and `augmentation_weight=0.1`. A zero weight disables that objective, but at least one effective objective must remain enabled. Angular adaptivity is restricted to `[0, 1]`, angular margin to `[0, pi]` radians, and their product to at most `1`; these bounds keep the adaptive target angle monotone. Noise-consistency standard deviation and OFSCIL alpha, noise variance, probability, and label strategy are separate settings. Margins, cosine scale, representative count, and prototype-calibration strength and temperature are configurable directly on `EmitterModel`.
 
 `fit_base` uses Adam with configurable epoch count, batch size, learning rate, weight decay, gradient clipping, patience, and minimum improvement. Validation data controls early stopping when supplied; otherwise training loss does. The returned `TrainingReport` records the resulting epoch metrics and early-stopping outcome. The best finite encoder checkpoint is restored before freezing. A failed training attempt is transactional: encoder tensors, batch-normalization buffers, mode, gradient flags, prototypes, and threshold state are restored before the error is propagated.
+
+`meta_train` uses only the caller-supplied base-training tensor. Every seeded episode has disjoint pseudo-old, pseudo-new, and pseudo-unknown emitters and disjoint samples. Pseudo-new classes use exactly K support samples to create differentiable temporary prototypes and separate query samples; pseudo-old queries use stored base prototypes; pseudo-unknown classes contribute only query samples and never enter the temporary known classifier. The method optimizes old/new query cross-entropy, an optional cosine-distance hinge for pseudo-unknown queries, and optional mean-squared off-diagonal prototype similarity. This is first-order prototypical episodic training, not second-order MAML.
+
+The pseudo-unknown hinge is a deliberate surrogate. Meta-RFF's full open-set loss depends on reciprocal points, which this phase explicitly does not implement. An optional one-block, single-head query/key/value self-attention calibrator operates on the combined normalized old/new prototype matrix with a residual output. Meta-RFF specifies this attention relationship but not head count, depth, feed-forward layers, normalization, or dropout; the small architecture is the documented project choice. It learns only during meta-training and freezes before real enrollment.
 
 ### Prototype lifecycle
 
@@ -486,9 +513,11 @@ After base training, each class first gets a center from all of its normalized e
 
 The representative count is balanced across all base emitters. It is the smaller of `representative_shots` (five by default) and the smallest available base-class count. A class with many training windows therefore does not get a more statistically advantaged prototype than a smaller class.
 
-`enroll` embeds all supplied support signals with the frozen encoder, averages the embeddings, normalizes the result, and appends it under the new physical-emitter ID. The usual protocol is five-shot; one-shot and every other positive support count follow the same API.
+`enroll` embeds all supplied support signals with the frozen encoder, averages the embeddings, normalizes the result, and appends it under each new physical-emitter ID. The usual protocol is five-shot; one-shot and every other positive support count follow the same API. A mapping enrolls several emitters as one atomic session; the single-emitter form remains supported.
 
-With `calibrate=True`, a new prototype is softly corrected toward similar base prototypes using temperature-scaled cosine weights and the configured calibration strength. The result is normalized again. This is optional and changes neither existing prototypes nor the encoder.
+With `calibrate=True`, stage one simultaneously corrects every raw new prototype toward a snapshot of all existing prototypes using temperature-scaled cosine weights and the configured strength. Stage two simultaneously corrects every stage-one prototype toward the other stage-one prototypes in that same enrollment session. Final prototypes are normalized and committed only after every class succeeds. A single-emitter session skips stage two. OFSCIL leaves its second-stage weights undefined and is inconsistent about the first-stage summation; this implementation uses the same cosine-softmax rule in both stages, sums all eligible existing prototypes, and treats the session snapshots as order-independent. OFSCIL calibration changes new prototypes only and never changes the encoder.
+
+When the optional learned calibrator is enabled, its frozen residual attention is applied after the separate OFSCIL stages to the combined old/new set. Those contextual outputs are committed atomically. Repeated learned-calibrator enrollment therefore recomputes context for the current combined prototype set; this is separate from the non-learned OFSCIL correction.
 
 ### Open-set recognition
 
@@ -500,9 +529,9 @@ distance = min over known emitters of (1 - cosine(query_embedding, prototype))
 
 Cosine distance is clamped to its valid `[0, 2]` range. `fit_threshold` calculates minimum distances for labeled known calibration samples, fits their mean and population standard deviation, applies the requested normal-distribution confidence quantile and scale, and clamps the resulting threshold to `[0, 2]`.
 
-Calibration labels are required and every label must already be represented by a prototype. This prevents accidentally fitting the boundary with labeled unknown emitters. The decision is known when the nearest distance is at or below the threshold, and unknown otherwise.
+Calibration labels are required and every label must already be represented by a prototype. This prevents accidentally fitting the boundary with labeled unknown emitters. The decision follows OFSCIL's strict inequality: known only when the nearest distance is below the threshold; equality and larger distances are unknown.
 
-Unknown clustering is intentionally not part of `EmitterModel`. A caller may collect rejected embeddings and cluster them independently without mutating identification behavior or model state.
+`cluster_unknown` remains independent from `identify`: callers pass embeddings already rejected as unknown plus labeled known embeddings. Known class means initialize fixed known labels, novel centers use seeded cosine k-means++, rejected samples may attach to any center, and centers update until assignments and cosine shift converge. `unknown_cluster_count` means the number of novel centers, not total centers. Omitting it runs a deterministic search over at most 32 candidate counts using mean cosine silhouette and prefers fewer clusters on ties; silhouette scoring uses at most 1,024 deterministically selected rejected samples. Similarity work outside that fixed scoring sample is chunked, so explicit cluster counts do not require a full rejected-sample-by-center allocation. This label-free estimator replaces the paper's internally inconsistent ACC/Davies–Bouldin objective, which requires unknown validation labels and uses an inverted score sign. Clustering never changes predictions, prototypes, thresholds, or enrollment.
 
 ### Numerical behavior
 
@@ -520,12 +549,13 @@ These protections preserve the tensor contract; they do not imply that a silent 
 
 `model.state` exposes everything required to reconstruct the model's behavior:
 
-- State schema and encoder-layout versions.
+- Model-state schema 2 and the encoder-layout version.
 - Encoder parameters and batch-normalization buffers.
+- Optional learned meta-calibrator tensors and whether training completed and froze them.
 - Whether the encoder is frozen.
 - Ordered base-emitter IDs and every known normalized prototype.
 - Current threshold statistics, when fitted.
-- Every objective, margin, augmentation, representative, and calibration setting.
+- Every deployed objective, augmentation, representative, OFSCIL-calibration, and learned-calibrator setting.
 - Seed, deterministic setting, requested device, and resolved device.
 
 All returned tensors are defensive CPU copies, although callers can still mutate the tensors inside their snapshot without affecting the live model. `EmitterModel.from_state(...)` applies strict staged validation of field names, versions, tensor shapes, dtypes, finite values, prototype norms, emitter ordering, and lifecycle consistency while reconstructing the model. A device argument selects where the reconstructed encoder will run; the device recorded in the state is reproducibility metadata, not a requirement that restoration use the same hardware.
@@ -555,11 +585,15 @@ The paper is architectural guidance, not an exact software specification. The im
 - Every embedding, mean, calibrated prototype, and fallback is explicitly normalized.
 - The adaptive angular target caps its modified angle at `pi` and never lets the margin increase the original target cosine. This extends the paper's raw angular formula so extremely hard samples cannot be rewarded after cosine reverses direction beyond `pi`.
 - The prototype training objective uses detached global class means refreshed once per epoch. This keeps the objective active even when a small minibatch contains one class and resolves the paper's iteration-versus-epoch ambiguity.
-- The augmentation objective uses deterministic Gaussian-noise embedding consistency. The paper's mixed auxiliary-class labels and sampling details are underspecified.
-- Enrollment calibration implements the paper's first base-to-new correction stage. Its simultaneous new-to-new stage does not match the one-emitter-at-a-time interface and is omitted.
+- The historical deterministic Gaussian-noise consistency mode remains the default baseline. OFSCIL class augmentation is a separate mode with explicit hard-source labeling because the paper never defines augmented-class targets.
+- Enrollment calibration implements both OFSCIL stages over atomic session snapshots. Cosine-softmax peer weights, use of every existing prototype, and final normalization resolve paper omissions or inconsistencies.
+- Meta episodes make pseudo-old/new/unknown roles and sample disjointness explicit because Meta-RFF's task notation is inconsistent about its query subsets and does not give role counts or seed rules.
+- Separate old/new query losses implement Meta-RFF's combined known-query classification objective. The optional unknown-distance hinge is not its reciprocal-point open-set objective.
+- Prototype separation is mean squared off-diagonal cosine similarity because Meta-RFF gives a masked Gram matrix but no scalar reduction.
+- The learned calibrator is one residual single-head attention block because Meta-RFF leaves depth, heads, FFN, dropout, and normalization unspecified.
 - One-shot enrollment treats the one support embedding as its prototype.
 - Threshold fitting defines population-standard-deviation, degenerate-data, clamping, and invalidation behavior that the paper leaves unspecified.
-- Unknown clustering is kept separate rather than coupling it to basic identification.
+- Unknown clustering is kept separate rather than coupling it to basic identification or automatically enrolling discovered clusters.
 
 ### Model-related files
 
@@ -579,11 +613,15 @@ The model tests cover:
 - Silent, shortest-length, and very large finite input stability.
 - Finite objective losses, gradients, and validation-driven early stopping.
 - Independently configured angular, prototype, and augmentation objectives.
+- Distinct `none`, noise-consistency, and seeded OFSCIL class-augmentation modes.
 - Balanced representative base prototypes.
-- Five-shot and one-shot enrollment with an unchanged frozen encoder.
-- Optional prototype calibration.
+- Atomic single- and multi-emitter enrollment with an unchanged frozen encoder.
+- Both simultaneous OFSCIL prototype-calibration stages.
+- Deterministic disjoint K-shot meta episodes, encoder updates/refreezing, optional pseudo-unknown margin, and optional prototype separation.
+- Learned calibrator training, freezing, enrollment, and state restoration.
 - Threshold invalidation after enrollment and known-only threshold fitting.
-- Known and unknown identification decisions.
+- Strict OFSCIL known/unknown boundary decisions.
+- Fixed-known cosine clustering, explicit and estimated novel-cluster counts, and no automatic enrollment.
 - Complete portable model-state reconstruction and invalid-state rejection.
 - Seed reproducibility, application RNG isolation, and failed-training rollback.
 - Integration with a small batch of `SignalWindow.iq` tensors.
@@ -601,9 +639,11 @@ The tests deliberately use small CPU batches and do not train on the complete GE
 
 - The model operates on already prepared I/Q tensors. It does not decode files, choose leakage-safe splits, or normalize source windows; those responsibilities belong to `sei.signals`.
 - Base training is intentionally one-time. Adding new emitters updates prototypes, not the encoder or cosine training classifier.
-- Calibration is available while enrolling a new emitter; there is no general API for silently replacing or recalculating an existing prototype.
+- Calibration is available while atomically enrolling one or several new emitters; there is no API for silently replacing an emitter.
 - Threshold fitting is supervised known-data calibration, not unknown-data tuning.
-- Unknown discovery or clustering, experiment tracking, complete-dataset training, and distributed training are not implemented by the model. Filesystem persistence and observation history belong to `sei.store`.
+- Clustering is an explicit post-rejection analysis call and never part of normal prediction or enrollment. Experiment tracking, complete-dataset training, and distributed training are not model responsibilities. Filesystem persistence and observation history belong to `sei.store`.
+- Input remains raw I/Q `[B, 2, L]`; Meta-RFF multi-feature signal construction is deferred and has no placeholder interface.
+- Reciprocal points are deferred; OFSCIL Gaussian distance thresholding remains the only open-set inference rule.
 
 ### Maintenance checklist
 
@@ -657,13 +697,15 @@ Schema version 1 is recorded in `PRAGMA user_version`. A version-zero file must 
 | --- | --- |
 | `emitters` | Canonical physical ID, typed ID JSON, metadata JSON, and first/last-seen UTC microseconds. |
 | `model_states` | Immutable model version, model-state schema, encoder version, frozen flag, expected prototype count, ordered base IDs, configuration, reproducibility data, and optional threshold state. |
-| `encoder_tensors` | Ordered named encoder parameters and buffers for each model version. |
+| `encoder_tensors` | Ordered named encoder parameters/buffers plus namespaced learned meta-calibrator tensors when enabled. |
 | `model_prototypes` | Ordered prototype snapshot for every emitter in a model, constrained to that model's encoder version. |
 | `prototype_versions` | Immutable per-emitter prototype versions tied to their source model and encoder. |
 | `enrollments` | Enrollment timestamp and provenance for each prototype version. |
 | `identifications` | Known/unknown decision, model and encoder version, distance, threshold, emitter references, timestamp, and provenance. |
 
 Foreign keys are enabled on every connection. Opening a versioned store verifies the table kinds, exact column layout, required primary/unique/foreign-key declarations, and existing foreign-key relationships. Model saves, enrollment/version writes, identification/seen-bound writes, and initial schema creation are atomic. Seen bounds use the minimum and maximum stored UTC timestamps, so late-arriving observations do not reverse them. Invalid or half-populated seen bounds are rejected. Unknown observations do not update the merely nearest known emitter, and an emitter's aggregate history is read from one SQLite snapshot.
+
+SQLite schema version 1 did not need a table redesign for model-state schema 2. Optional calibrator tensors use reserved names in the existing tensor table, and a reserved serialization-only configuration key records whether meta-training completed. Loading splits those values back into the public `EmitterModelState`; the reserved key never appears in the model's public configuration mapping.
 
 ### Serialization and integrity
 
@@ -700,21 +742,29 @@ The tests cover emitter reopen, exact tensor/state restoration, immutable model 
 
 ### Purpose and ownership
 
-The experiments module is the small orchestration layer around the public `sei.signals` and `sei.model` interfaces. It assigns disjoint emitter roles, trains and calibrates one `EmitterModel`, runs the initial open-set evaluation, enrolls incremental emitters one session at a time, and evaluates after every session.
+The experiments module is the small orchestration layer around the public `sei.signals`, `sei.model`, and `sei.store` interfaces. It assigns disjoint emitter roles, optionally samples base-only meta tasks, trains and calibrates one `EmitterModel`, runs open-set evaluation, enrolls configured groups of incremental emitters, optionally clusters rejected embeddings, and evaluates after every enrollment session. Its end-to-end validator also proves the final public model state survives a temporary SQLite close/reopen cycle with identical predictions.
 
-It owns experiment protocol and reporting. It does not split, window, normalize, or decode signals; implement embeddings, prototypes, enrollment, or thresholds; or persist operational state through `sei.store`.
+It owns experiment protocol and reporting. It does not split, window, normalize, or decode signals; implement embeddings, prototypes, enrollment, or thresholds; or implement SQL and model-state serialization.
 
 ### Public interface
 
 | Name | Responsibility |
 | --- | --- |
-| `ExperimentConfig` | Effective emitter counts, seed, device and determinism settings, base-training controls, threshold controls, and enrollment-calibration choice. |
+| `ExperimentConfig` | Effective emitter counts, seed, device/determinism, base/meta-training, augmentation, enrollment-session/calibration, OFSCIL threshold, prototype-separation, learned-calibrator, and optional clustering controls. |
+| `MetaEpisodeConfig` / `MetaEpisode` | Deterministic role/shot request and one sampled temporary pseudo-old/new/unknown task whose indices refer only to the base-training tensor. |
 | `ExperimentPlan` | Disjoint base, incremental, and unknown emitter assignments. Incremental tuple order is session order. `from_emitters(...)` produces the seeded plan, and `support_samples(...)` selects a session's five shots. |
 | `ExperimentMetrics` | Metrics and the labeled confusion matrix for one evaluation stage. `from_predictions(...)` is also usable independently. |
-| `EvaluationResult` | One pre-enrollment or post-session evaluation, including known/old/new emitter sets, sample provenance, threshold statistics, and metrics. |
-| `RunResult` | Complete in-memory run, effective configuration and plan, public model metadata, training report, evaluations, JSON serialization, and concise final summary. |
+| `EvaluationResult` | One pre-enrollment or post-session evaluation, including known/old/new emitter sets, sample provenance, threshold statistics, public identifications, and metrics. |
+| `RunResult` | Complete in-memory run, effective configuration/plan, base and optional meta reports, encoder-freeze evidence, evaluations, optional clustering, final public model state, JSON serialization, and concise final summary. Deployable tensor state is intentionally omitted from JSON. |
+| `DatasetIdentity` | Dataset name, version, public loader, and source recorded by an end-to-end run. |
+| `ValidationCheck` | One named pipeline-integrity result with PASS/FAIL evidence. |
+| `EndToEndResult` | Versioned validation result containing the experiment, checks, exact pre/post-restore identifications, counts, runtime, limitations, and JSON document. |
 | `ExperimentError` | Clear protocol, plan, sample-availability, overlap, prediction, and artifact errors. |
 | `run_experiment(...)` | Executes the complete lifecycle and optionally publishes JSON research artifacts. |
+| `sample_meta_episodes(...)` | Samples seeded, class-disjoint and sample-disjoint exact-K tasks from base-training labels. |
+| `ablation_presets(base)` | Returns the six named feature presets over one shared role, sample, seed, optimizer, session, threshold, and evaluation protocol. |
+| `run_end_to_end(...)` | Accepts prepared public `SignalSplits`, runs the lifecycle without report files, saves/restores the final state through a temporary `SQLiteStore`, removes the database, and returns structured evidence. |
+| `write_end_to_end_report(...)` | Explicitly publishes one end-to-end result as exactly `result.json` and `report.html`. |
 
 A minimal generated-plan run is:
 
@@ -729,32 +779,92 @@ result = run_experiment(
         unknown_emitter_count=1,
         seed=7,
     ),
-    artifact_dir="artifacts/run-007",
 )
 ```
 
 Pass an `ExperimentPlan` through `plan=` when emitter roles must be explicit. Its seed and role counts must match the configuration, and its roles must cover exactly the emitters represented by the supplied splits.
 
+`ablation_presets(base)` returns, in stable order:
+
+| Preset | Enabled changes over the historical baseline |
+| --- | --- |
+| `baseline` | Noise-consistency augmentation; no prototype calibration, meta-training, separation, learned calibrator, or clustering. |
+| `ofscil_complete` | OFSCIL class augmentation and atomic two-stage enrollment calibration. |
+| `ofscil_complete_meta` | OFSCIL completion plus eight deterministic base-only meta episodes. |
+| `ofscil_complete_meta_orthogonal` | Meta preset plus off-diagonal prototype-separation loss. |
+| `ofscil_complete_meta_calibrator` | Meta preset plus the learned residual attention calibrator; separation remains off for isolation. |
+| `full_current_phase` | OFSCIL completion, meta episodes, pseudo-unknown distance margin, separation, learned calibrator, OFSCIL thresholding, and optional rejected-embedding clustering. |
+
+The factory applies one common grouped enrollment schedule to every returned preset so an ablation comparison keeps roles, source samples, seeds, optimizer settings, thresholds, and evaluation stages fixed. A plain default `ExperimentConfig` retains the pre-upgrade sequential noise-consistency baseline. Meta presets require at least three base emitters and enough training samples for `support_shots + query_shots`; invalid datasets fail with the unmet counts rather than sampling validation or test data.
+
 ### Lifecycle
 
 For one call to `run_experiment(...)`:
 
-1. Materialize the public train, validation, and test windows and reject physical source-range overlap from train or validation into test.
+1. Inspect public train, validation, and test capture metadata, reject shared capture groups, capture IDs, or physical source ranges, and keep I/Q windows lazy and batch-indexed.
 2. Generate a seeded plan or validate the caller's explicit plan. Base, incremental, and unknown roles must be disjoint, and the literal emitter ID `UNKNOWN` is reserved for open-set output.
-3. Train the base model from base-emitter training windows, using base-emitter validation windows for the model's public validation contract.
-4. Fit the initial open-set threshold from base-emitter validation windows.
-5. Evaluate all test windows before enrollment.
-6. For each incremental emitter in plan order, deterministically choose exactly five non-test-overlapping support windows from the training split and enroll them into the same model instance.
-7. Refit the threshold from validation windows for every currently known emitter, then evaluate all test windows again.
-8. Return the complete in-memory result and, when requested, publish its research artifacts.
+3. Train the base model only from base-emitter training windows, use base-emitter validation windows for early stopping, restore the best validation checkpoint, and freeze the encoder. Test windows are never used for model selection.
+4. When configured, sample every pseudo-old/new/unknown episode from those same base-training windows, meta-train, rebuild base prototypes, and verify the encoder is frozen again.
+5. Fit the initial OFSCIL open-set threshold from base-emitter validation windows and evaluate all test windows.
+6. Deterministically choose exactly five non-test-overlapping supports for every incremental emitter. Group emitters by `enrollment_session_size` and atomically enroll each group in plan order.
+7. Refit the OFSCIL threshold from validation windows for every currently known emitter, then evaluate all test windows after each actual session.
+8. When enabled, embed only final rejected test windows and cluster them with labeled final-known validation embeddings; never enroll the clusters.
+9. Return the complete in-memory result and, when requested, publish its research artifacts.
 
 Test emitter IDs are used only for exhaustive role planning or validation and for evaluation scoring. Test windows and labels are never supplied to base training, enrollment, or threshold calibration. Unknown-role emitters are never trained, enrolled, or included in calibration. Reusing one model preserves every previously known emitter while sessions append new prototypes.
 
-Every incremental emitter needs at least five eligible training windows and a validation window for post-enrollment recalibration. The runner rejects any train/test source overlap before planning. The standalone `ExperimentPlan.support_samples(...)` method also filters overlapping candidates before it checks shot availability.
+Every incremental emitter needs at least five eligible training windows and a validation window for post-enrollment recalibration. The runner rejects overlap between train, validation, and test partitions, and between base-training and selected enrollment windows. The standalone `ExperimentPlan.support_samples(...)` method also filters test-overlapping candidates before it checks shot availability.
+
+### End-to-end validation
+
+`run_end_to_end(...)` consumes prepared `SignalSplits`, so signal loading and dataset-specific metadata remain in `sei.signals`. It adds these integrity checks without duplicating model or store behavior:
+
+- Base, incremental, and unknown roles are disjoint.
+- Train, calibration, enrollment, and test sources remain isolated.
+- Base fitting froze the encoder.
+- Threshold samples came only from the validation partition.
+- Every enrolled emitter used exactly five labeled training windows, including grouped sessions.
+- Base emitters remain available and unknown-role emitters never enter the known set.
+- Metrics are finite where defined, and every square confusion matrix sums to its evaluation sample count.
+- The final public model state saves through `SQLiteStore`, survives close/reopen, reconstructs through `EmitterModel.from_state`, and produces identical `Identification` values.
+- The temporary SQLite database is removed before the result returns.
+
+These checks determine PASS/FAIL. Accuracy is recorded evidence and never fails the smoke validation.
+
+The existing capped GENESYS smoke validation is:
+
+```bash
+uv run sei-e2e --config configs/e2e/hovering-smoke.toml
+```
+
+The TOML names a loader key from the command's explicit approved-loader allowlist, along with emitter roles, generic cap controls, signal split controls, minimal training controls, limitations, and the artifact root. The shipped allowlist currently maps `sei.signals:load_genesys_hovering` to the public GENESYS loader. The smoke configuration selects two base emitters, one incremental emitter, one unknown emitter, three leakage groups per emitter, six windows per group, five enrollment shots, and one CPU epoch.
+
+The balanced Hovering-UAV evaluation uses the same command and flow:
+
+```bash
+uv run sei-e2e --config configs/e2e/hovering-uav.toml --dry-run
+uv run sei-e2e --config configs/e2e/hovering-uav.toml --resume
+```
+
+It uses every eligible capture, seven balanced 4/2/1 role rotations, the six available ablation presets, and one aggregate two-file report. `multi_feature`, `reciprocal_osr`, and `full_combined` are recorded as deferred and are not executed. A future dataset needs a public loader returning `SignalCorpus`, an explicit entry in the command's approved-loader allowlist, and a configuration file; model, store, metrics, and report code do not change.
+
+The hidden `<artifact-root>/.<run-id>.checkpoint.json` file is trusted local
+working state for `--resume`. Its schema, protocol and environment identity,
+signal-payload fingerprints, grouped count evidence, and execution policy are
+validated before a cell is reused, which detects corruption and incompatible
+runs. A domain-separated SHA-256 digest of local host identifiers binds the
+checkpoint to its originating host without publishing the hostname or hardware
+address; it is a pseudonymous compatibility identifier, not authentication.
+Moving the checkpoint to another host or changing Torch threading,
+determinism, matmul/backend flags, or selected execution environment variables
+therefore intentionally invalidates resume. The file is not authenticated with
+a keyed MAC or digital signature, so it must remain owned and writable only by
+the trusted experiment operator. Discard it instead of resuming when an
+untrusted user may have modified it.
 
 ### Determinism and reproducibility
 
-`ExperimentConfig.seed` controls both role assignment and support-shot sampling. With the same emitter set, split contents, configuration, and execution environment, the generated plan and selected support references repeat. An explicit plan must use the same integer seed as its configuration.
+`ExperimentConfig.seed` controls role assignment, support-shot sampling, meta episodes, model training, and unknown-center initialization. With the same emitter set, split contents, configuration, and execution environment, the plan, support references, episodes, and CPU results repeat. An explicit plan must use the same integer seed as its configuration.
 
 The result records the effective configuration, requested and resolved model device, determinism setting, model seed, public model configuration, and encoder version. This captures the public inputs needed to audit a run without reading private model state.
 
@@ -771,37 +881,54 @@ Each evaluation reports:
 
 An accuracy for an empty sample group is `None`. Precision or recall with a zero denominator is `None`, and F1 is `None` when either input is undefined. Harmonic accuracy is `None` when either old or new group is empty, and `0.0` when both populated component accuracies are zero. An empty evaluation has `None` overall and unknown-detection accuracy rather than inventing a score.
 
-### Research artifacts
+### Artifacts and report
 
 Passing `artifact_dir=` publishes one new directory containing:
 
 | File | Contents |
 | --- | --- |
-| `result.json` | `RunResult.to_dict()`: effective configuration and seed, emitter roles and sessions, model reproducibility metadata, training report, per-stage sample provenance, threshold statistics, metrics, and confusion matrices. |
+| `result.json` | `RunResult.to_dict()`: effective configuration/seed, emitter roles/sessions, model reproducibility, base/meta reports, per-stage provenance, OFSCIL thresholds, metrics, confusion matrices, and optional clustering diagnostics. |
 | `summary.json` | `RunResult.summary`: seed, completed-session count, final known emitters, and final metrics. |
 
 Both files are fully written and synchronized in a sibling temporary directory before that directory is renamed into place. A reader therefore sees either no run or the complete run, not half of one. An existing target directory is never overwritten. Artifacts contain references to source windows, not raw I/Q tensors.
 
-Results currently remain in memory and research artifacts are written directly. Integration with `sei.store` is intentionally deferred; when needed, it must use only that module's public interface rather than adding SQL or persistence behavior here.
+Standard `run_experiment(...)` results remain in memory and do not use the store. The end-to-end path adds only a temporary persistence proof through the public `SQLiteStore` interface; no SQL or serialization detail enters experiments.
+
+The explicit `sei-e2e` command instead creates exactly:
+
+```text
+artifacts/evaluation/<run-id>/
+├── report.html
+└── result.json
+```
+
+`result.json` is schema-versioned and records dataset identity, seed, effective experiment and signal-preparation configuration, module/model/encoder versions, emitter roles and session plan, sample counts, named checks, before/per-session/final metrics, confusion values, persistence evidence, runtime, and limitations. `report.html` is a deterministic rendering of those exact JSON bytes; a SHA-256 link is embedded in its metadata. It is self-contained, responsive, print-friendly, and uses inline SVG for the public pipeline and rejection-distance trace. No PNG, CSV, log, or database file is retained. Existing targets are never overwritten.
+
+Ordinary `run_end_to_end(...)` calls do not write reports. Normal tests use only pytest temporary directories, and the synthetic validation leaves no report or database behind.
 
 ### Experiment-related files and tests
 
 | File | Responsibility |
 | --- | --- |
 | `sei/experiments/__init__.py` | Public values, deterministic planning, lifecycle runner, metrics, serialization, and artifact publication. |
+| `sei/experiments/_e2e.py` | Dataset-neutral validation checks, public store round trip, versioned result document, and deterministic two-file report rendering. |
+| `sei/experiments/__main__.py` | `sei-e2e` TOML parsing, fixed approved-loader lookup, generic subset capping, and explicit command execution. |
+| `configs/e2e/hovering-smoke.toml` | Small real GENESYS validation plan. |
 | `tests/test_experiments.py` | Public behavioral tests with real synthetic `SignalSplits` and a tiny real `EmitterModel`. |
 
-The normal tests cover seeded and explicit plans, disjoint roles, five-shot selection, insufficient and overlapping support, partition leakage, metrics and confusion matrices, empty metric groups, sequential enrollment, threshold recalibration, public result metadata, and artifact reproducibility and non-overwrite behavior.
+The normal tests cover every named preset, seeded disjoint exact-K meta tasks, five-shot support selection, insufficient and overlapping data, every partition overlap, metrics, sequential and grouped enrollment, full-current-phase synthetic execution, optional clustering, learned-calibrator store restoration, exact predictions, schema evidence, and deterministic two-file report output in temporary directories.
 
-The same test file contains an opt-in real GENESYS UAV smoke path. Set `SEI_UAV_SMOKE_ROOT` to the hovering-dataset directory and select `test_capped_real_uav_experiment_smoke` explicitly. It symlinks a tiny capped subset into a temporary corpus, uses two base emitters, one five-shot incremental emitter, one unknown emitter, and minimal training; it has no accuracy assertion and is skipped during normal test runs.
+The same test file contains an opt-in command-level GENESYS smoke path. Set `SEI_UAV_SMOKE_ROOT` to the hovering-dataset directory and select `test_capped_real_uav_experiment_smoke` explicitly. It redirects both persistent files to a pytest temporary directory and has no accuracy assertion.
 
 ### Current boundaries
 
 - The runner accepts already-created `SignalSplits`; all dataset-specific loading and signal preparation stay in `sei.signals`.
 - Role counts intentionally cover the complete emitter set represented by the splits. Selecting a smaller emitter subset is a caller-side dataset-capping operation.
 - Training, embedding, enrollment, prototype, identification, and threshold math stay in `EmitterModel`.
-- Each incremental emitter is enrolled once per plan, sequentially, with exactly five support windows.
-- The runner emits research JSON but does not save model state or encounter history.
+- Each incremental emitter is enrolled once per plan with exactly five support windows; `enrollment_session_size` controls atomic grouping and defaults to the historical singleton schedule.
+- `run_end_to_end(...)` persists only its final model state for the temporary close/reopen proof; it does not retain the database or write encounter history.
+- Only the explicit report writer and `sei-e2e` command create the HTML validation report.
+- Multi-feature signal input and reciprocal-point recognition remain explicitly deferred. Experiments expose no dormant flags or state for either, and prediction continues to use the OFSCIL Gaussian distance threshold.
 
 ### Maintenance checklist
 
@@ -813,4 +940,5 @@ When changing experiments, ask:
 - Does every session preserve old emitters, recalibrate from non-test data, and evaluate afterward?
 - Do metric edge cases return the documented `None` or zero values?
 - Do `result.json` and `summary.json` still reproduce their in-memory values and publish as one atomic, non-overwriting run directory?
+- Does every explicit end-to-end directory contain only matching `result.json` and `report.html`, with no retained database or sidecar file?
 - Has any responsibility drifted into signals, model internals, SQL, or store implementation details?

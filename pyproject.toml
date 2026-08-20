@@ -10,6 +10,7 @@ dependencies = [
 ]
 
 [project.scripts]
+sei-e2e = "sei.experiments.__main__:main"
 sei-signals = "sei.signals.__main__:main"
 
 [build-system]

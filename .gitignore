@@ -1,4 +1,5 @@
 /data/
+/artifacts/e2e/
 /.venv/
 /.pytest_cache/
 __pycache__/

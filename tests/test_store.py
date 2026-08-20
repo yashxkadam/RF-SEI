@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -106,6 +107,150 @@ def test_model_state_survives_close_and_reopen_without_losing_tensor_data(
         assert torch.equal(actual, expected)
     restored = EmitterModel.from_state(loaded, device="cpu")
     assert restored.known_emitters == ("radio-a", 202)
+
+
+def test_learned_meta_calibrator_state_survives_store_round_trip(
+    tmp_path: Path,
+) -> None:
+    initial = EmitterModel(
+        device="cpu", seed=32, learned_meta_calibrator=True
+    ).state
+    assert initial.meta_calibrator_parameters is not None
+    parameters = {
+        name: tensor + (0.125 if position == 0 else 0.0)
+        for position, (name, tensor) in enumerate(
+            initial.meta_calibrator_parameters.items()
+        )
+    }
+    prototypes = {
+        "radio-a": torch.nn.functional.one_hot(torch.tensor(0), 38).float(),
+        "radio-b": torch.nn.functional.one_hot(torch.tensor(1), 38).float(),
+    }
+    state = replace(
+        initial,
+        encoder_frozen=True,
+        meta_calibrator_parameters=parameters,
+        meta_calibrator_trained=True,
+        base_emitters=("radio-a", "radio-b"),
+        prototypes=prototypes,
+    )
+    EmitterModel.from_state(state, device="cpu")
+    database = tmp_path / "sei.sqlite3"
+    store = SQLiteStore.open(database)
+    store.save_model_state("meta-calibrated-v1", state)
+    store.close()
+
+    reopened = SQLiteStore.open(database)
+    try:
+        loaded = reopened.load_model_state("meta-calibrated-v1")
+    finally:
+        reopened.close()
+
+    assert loaded.meta_calibrator_trained
+    assert loaded.meta_calibrator_parameters is not None
+    assert tuple(loaded.meta_calibrator_parameters) == tuple(parameters)
+    for name, expected in parameters.items():
+        torch.testing.assert_close(loaded.meta_calibrator_parameters[name], expected)
+    restored = EmitterModel.from_state(loaded, device="cpu")
+    assert restored.meta_calibrator_frozen
+
+
+def test_schema_one_store_row_loads_as_a_migrated_schema_two_state(
+    tmp_path: Path,
+) -> None:
+    model = EmitterModel(
+        device="cpu",
+        seed=35,
+        augmentation_noise_std=0.09,
+        calibration_strength=0.3,
+    )
+    state = model.state
+    database = tmp_path / "sei.sqlite3"
+    store = SQLiteStore.open(database)
+    store.save_model_state("legacy-model-v1", state)
+    store.close()
+    with sqlite3.connect(database) as connection:
+        encoded = connection.execute(
+            """
+            SELECT configuration_json
+            FROM model_states
+            WHERE model_version = 'legacy-model-v1'
+            """
+        ).fetchone()[0]
+        legacy_configuration = json.loads(encoded)
+        for field in (
+            "augmentation_mode",
+            "augmentation_alpha",
+            "augmentation_noise_variance",
+            "augmentation_probability",
+            "augmentation_label_strategy",
+            "learned_meta_calibrator",
+            "__meta_calibrator_trained__",
+        ):
+            legacy_configuration.pop(field)
+        connection.execute(
+            """
+            UPDATE model_states
+            SET model_schema_version = 1,
+                configuration_json = ?
+            WHERE model_version = 'legacy-model-v1'
+            """,
+            (json.dumps(legacy_configuration, allow_nan=False),),
+        )
+
+    reopened = SQLiteStore.open(database)
+    try:
+        loaded = reopened.load_model_state("legacy-model-v1")
+    finally:
+        reopened.close()
+
+    assert loaded.schema_version == 2
+    assert loaded.meta_calibrator_parameters is None
+    assert not loaded.meta_calibrator_trained
+    assert loaded.configuration["augmentation_mode"] == "noise_consistency"
+    assert loaded.configuration["augmentation_alpha"] == 0.5
+    assert loaded.configuration["augmentation_noise_variance"] == 4e-4
+    assert loaded.configuration["augmentation_probability"] == 1.0
+    assert loaded.configuration["augmentation_label_strategy"] == "source_a"
+    assert loaded.configuration["learned_meta_calibrator"] is False
+    assert loaded.configuration["augmentation_noise_std"] == 0.09
+    assert loaded.configuration["calibration_strength"] == 0.3
+    restored = EmitterModel.from_state(loaded, device="cpu")
+    query = torch.randn(
+        2,
+        64,
+        generator=torch.Generator().manual_seed(35),
+        dtype=torch.float32,
+    )
+    torch.testing.assert_close(restored.embed(query), model.embed(query))
+
+
+def test_loading_still_rejects_an_unknown_model_state_schema(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "sei.sqlite3"
+    store = SQLiteStore.open(database)
+    store.save_model_state(
+        "future-model-v99", EmitterModel(device="cpu", seed=36).state
+    )
+    store.close()
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            UPDATE model_states
+            SET model_schema_version = 99
+            WHERE model_version = 'future-model-v99'
+            """
+        )
+
+    reopened = SQLiteStore.open(database)
+    try:
+        with pytest.raises(
+            StoreCorruptionError, match="unsupported model-state schema 99"
+        ):
+            reopened.load_model_state("future-model-v99")
+    finally:
+        reopened.close()
 
 
 def test_reenrollment_appends_immutable_prototype_versions(tmp_path: Path) -> None:
@@ -497,6 +642,172 @@ def test_identification_uses_the_saved_threshold_at_the_exact_boundary(
     store.close()
     assert history is not None
     assert history.identifications == ()
+
+
+def test_exact_threshold_boundary_persists_and_loads_as_unknown(
+    tmp_path: Path,
+) -> None:
+    initial = EmitterModel(device="cpu", seed=65).state
+    prototypes = {
+        "radio-a": torch.nn.functional.one_hot(torch.tensor(0), 38).float(),
+        "radio-b": torch.nn.functional.one_hot(torch.tensor(1), 38).float(),
+    }
+    threshold = ThresholdStatistics(
+        sample_count=4,
+        mean=0.25,
+        std=0.0,
+        confidence=0.95,
+        scale=1.0,
+        threshold=0.25,
+        calibrated_emitters=("radio-a", "radio-b"),
+    )
+    state = replace(
+        initial,
+        encoder_frozen=True,
+        base_emitters=("radio-a", "radio-b"),
+        prototypes=prototypes,
+        threshold_statistics=threshold,
+    )
+    database = tmp_path / "sei.sqlite3"
+    store = SQLiteStore.open(database)
+    store.save_model_state("field-model-v1", state)
+
+    persisted = store.record_identification(
+        "field-model-v1",
+        Identification(False, None, "radio-a", 0.25, 0.25),
+        observed_at=datetime(2026, 8, 19, 15, 45, tzinfo=timezone.utc),
+        provenance={"capture_id": "exact-threshold"},
+    )
+    store.close()
+
+    reopened = SQLiteStore.open(database)
+    try:
+        loaded = reopened.list_unknown_observations()
+    finally:
+        reopened.close()
+
+    assert not persisted.known
+    assert persisted.predicted_emitter is None
+    assert loaded == (persisted,)
+
+
+def test_open_migrates_legacy_boundary_known_rows_to_strict_unknown(
+    tmp_path: Path,
+) -> None:
+    initial = EmitterModel(device="cpu", seed=66).state
+    prototypes = {
+        "radio-a": torch.nn.functional.one_hot(torch.tensor(0), 38).float(),
+        "radio-b": torch.nn.functional.one_hot(torch.tensor(1), 38).float(),
+    }
+    threshold = ThresholdStatistics(
+        sample_count=4,
+        mean=0.25,
+        std=0.0,
+        confidence=0.95,
+        scale=1.0,
+        threshold=0.25,
+        calibrated_emitters=("radio-a", "radio-b"),
+    )
+    state = replace(
+        initial,
+        encoder_frozen=True,
+        base_emitters=("radio-a", "radio-b"),
+        prototypes=prototypes,
+        threshold_statistics=threshold,
+    )
+    database = tmp_path / "legacy.sqlite3"
+    store = SQLiteStore.open(database)
+    store.save_model_state("field-model-v1", state)
+    store.upsert_emitter("radio-b", metadata={"preserve": "metadata"})
+    known_time = datetime(2026, 8, 19, 10, 0, tzinfo=timezone.utc)
+    unknown_time = datetime(2026, 8, 19, 11, 0, tzinfo=timezone.utc)
+    boundary_time = datetime(2026, 8, 19, 12, 0, tzinfo=timezone.utc)
+    known = store.record_identification(
+        "field-model-v1",
+        Identification(True, "radio-a", "radio-a", 0.1, 0.25),
+        observed_at=known_time,
+        provenance={"capture_id": "preserve-known"},
+    )
+    unknown = store.record_identification(
+        "field-model-v1",
+        Identification(False, None, "radio-b", 0.7, 0.25),
+        observed_at=unknown_time,
+        provenance={"capture_id": "preserve-unknown"},
+    )
+    legacy_boundary = store.record_identification(
+        "field-model-v1",
+        Identification(True, "radio-a", "radio-a", 0.2, 0.25),
+        observed_at=boundary_time,
+        provenance={"capture_id": "migrate-boundary"},
+    )
+    store.close()
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            UPDATE identifications
+            SET distance = threshold
+            WHERE observation_id = ?
+            """,
+            (legacy_boundary.observation_id,),
+        )
+        connection.execute("PRAGMA user_version = 1")
+        unrelated_before = connection.execute(
+            """
+            SELECT *
+            FROM identifications
+            WHERE observation_id IN (?, ?)
+            ORDER BY observation_id
+            """,
+            (known.observation_id, unknown.observation_id),
+        ).fetchall()
+
+    reopened = SQLiteStore.open(database)
+    try:
+        history = reopened.get_emitter_history("radio-a")
+        migrated_unknowns = reopened.list_unknown_observations()
+        unrelated_emitter = reopened.get_emitter("radio-b")
+    finally:
+        reopened.close()
+
+    assert history is not None
+    assert history.identifications == (known,)
+    assert history.emitter.first_seen_at == known_time
+    assert history.emitter.last_seen_at == known_time
+    assert [record.observation_id for record in migrated_unknowns] == [
+        unknown.observation_id,
+        legacy_boundary.observation_id,
+    ]
+    migrated_boundary = migrated_unknowns[1]
+    assert not migrated_boundary.known
+    assert migrated_boundary.predicted_emitter is None
+    assert migrated_boundary.nearest_emitter == "radio-a"
+    assert migrated_boundary.distance == migrated_boundary.threshold == 0.25
+    assert migrated_boundary.provenance == {"capture_id": "migrate-boundary"}
+    assert unrelated_emitter is not None
+    assert unrelated_emitter.metadata == {"preserve": "metadata"}
+
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        unrelated_after = connection.execute(
+            """
+            SELECT *
+            FROM identifications
+            WHERE observation_id IN (?, ?)
+            ORDER BY observation_id
+            """,
+            (known.observation_id, unknown.observation_id),
+        ).fetchall()
+        boundary_row = connection.execute(
+            """
+            SELECT known, predicted_emitter_key, predicted_emitter_json
+            FROM identifications
+            WHERE observation_id = ?
+            """,
+            (legacy_boundary.observation_id,),
+        ).fetchone()
+    assert unrelated_after == unrelated_before
+    assert boundary_row == (0, None, None)
 
 
 def test_loading_detects_corrupted_tensor_bytes(tmp_path: Path) -> None:

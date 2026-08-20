@@ -1,0 +1,50 @@
+schema_version = 1
+scenario = "balanced_rotations"
+run_prefix = "hovering-uav"
+limitations = [
+  "The evaluation uses one leading 2,048-sample window per capture so the complete corpus can be streamed without a capture cap.",
+  "Center frequency is confounded with physical identity for parts of this dataset; strong accuracy alone does not establish hardware fingerprinting.",
+  "Unknown clustering is post-identification analysis and does not alter the primary identification metrics.",
+]
+
+[dataset]
+name = "GENESYS Hovering UAV"
+version = "UAV-SigMF-float16"
+loader = "sei.signals:load_genesys_hovering"
+root = "data/hovering/UAV-Sigmf-float16"
+
+[roles]
+base_count = 4
+incremental_count = 2
+unknown_count = 1
+
+[signals]
+window_length = 2048
+stride = 1000000
+ratios = [0.6, 0.2, 0.2]
+normalization = "unit_power"
+
+[experiment]
+seed = 37
+device = "auto"
+deterministic = true
+epochs = 200
+batch_size = 256
+patience = 12
+enrollment_session_size = 2
+require_distinct_enrollment_captures = true
+
+[evaluation]
+modes = [
+  "baseline",
+  "ofscil_complete",
+  "ofscil_complete_meta",
+  "ofscil_complete_meta_orthogonal",
+  "ofscil_complete_meta_calibrator",
+  "full_current_phase",
+]
+deferred_modes = ["multi_feature", "reciprocal_osr", "full_combined"]
+strongest_current = "full_current_phase"
+
+[output]
+root = "artifacts/evaluation"

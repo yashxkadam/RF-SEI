@@ -26,8 +26,12 @@ from sei.model import (
     Identification,
     ThresholdStatistics,
 )
+from sei.model._emitter import _migrate_model_state
 
-_STORE_SCHEMA_VERSION = 1
+_STORE_SCHEMA_VERSION = 2
+_LEGACY_STORE_SCHEMA_VERSION = 1
+_META_CALIBRATOR_TENSOR_PREFIX = "__meta_calibrator__."
+_META_CALIBRATOR_TRAINED_KEY = "__meta_calibrator_trained__"
 _STORE_TABLES = frozenset(
     {
         "emitters",
@@ -306,7 +310,11 @@ class SQLiteStore:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys = ON")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, _STORE_SCHEMA_VERSION):
+            if version not in (
+                0,
+                _LEGACY_STORE_SCHEMA_VERSION,
+                _STORE_SCHEMA_VERSION,
+            ):
                 raise UnsupportedStoreVersionError(
                     f"unsupported store schema {version}; expected "
                     f"{_STORE_SCHEMA_VERSION}"
@@ -318,6 +326,9 @@ class SQLiteStore:
                         "database has schema version 0 but is not empty"
                     )
                 _create_schema(connection)
+            elif version == _LEGACY_STORE_SCHEMA_VERSION:
+                _verify_schema(connection)
+                _migrate_store_schema_v1_to_v2(connection)
             _verify_schema(connection)
         except StoreError:
             if connection.in_transaction:
@@ -427,12 +438,17 @@ class SQLiteStore:
         )
         if not isinstance(state, EmitterModelState):
             raise TypeError("state must be an EmitterModelState")
+        state = _migrate_model_state(state)
         EmitterModel.from_state(state, device="cpu")
 
         base_emitters_json = _encode_emitter_ids(state.base_emitters)
         threshold_json = _encode_threshold(state.threshold_statistics)
+        stored_configuration = dict(state.configuration)
+        stored_configuration[_META_CALIBRATOR_TRAINED_KEY] = (
+            state.meta_calibrator_trained
+        )
         configuration_json = _dump_json_mapping(
-            state.configuration, "model configuration"
+            stored_configuration, "model configuration"
         )
         reproducibility_json = _dump_json_mapping(
             state.reproducibility, "model reproducibility metadata"
@@ -456,6 +472,27 @@ class SQLiteStore:
                 state.encoder_parameters.items()
             )
         ]
+        if state.meta_calibrator_parameters is not None:
+            offset = len(encoder_tensors)
+            encoder_tensors.extend(
+                (
+                    offset + position,
+                    f"{_META_CALIBRATOR_TENSOR_PREFIX}{name}",
+                    _encode_tensor(
+                        tensor,
+                        identity=_tensor_identity(
+                            "encoder",
+                            model_version,
+                            state.encoder_version,
+                            offset + position,
+                            f"{_META_CALIBRATOR_TENSOR_PREFIX}{name}",
+                        ),
+                    ),
+                )
+                for position, (name, tensor) in enumerate(
+                    state.meta_calibrator_parameters.items()
+                )
+            )
         prototypes = []
         for position, (emitter_id, tensor) in enumerate(state.prototypes.items()):
             emitter_key, emitter_json = _encode_emitter_id(emitter_id)
@@ -609,6 +646,7 @@ class SQLiteStore:
             raise ValueError("stored prototype count is invalid")
 
         encoder_parameters: dict[str, Tensor] = {}
+        meta_calibrator_parameters: dict[str, Tensor] = {}
         for tensor_row in self._connection.execute(
             """
             SELECT ordinal, name, dtype, shape_json, tensor_data, checksum
@@ -622,16 +660,23 @@ class SQLiteStore:
             name = tensor_row["name"]
             if type(ordinal) is not int or not isinstance(name, str):
                 raise ValueError("stored encoder tensor identity is invalid")
-            if name in encoder_parameters:
-                raise ValueError("stored encoder contains duplicate tensor names")
-            encoder_parameters[name] = _decode_tensor(
+            destination = encoder_parameters
+            stored_name = name
+            if name.startswith(_META_CALIBRATOR_TENSOR_PREFIX):
+                name = name.removeprefix(_META_CALIBRATOR_TENSOR_PREFIX)
+                if not name:
+                    raise ValueError("stored meta-calibrator tensor name is empty")
+                destination = meta_calibrator_parameters
+            if name in destination:
+                raise ValueError("stored model contains duplicate tensor names")
+            destination[name] = _decode_tensor(
                 tensor_row,
                 identity=_tensor_identity(
                     "encoder",
                     model_version,
                     row["encoder_version"],
                     ordinal,
-                    name,
+                    stored_name,
                 ),
             )
         prototypes: dict[Hashable, Tensor] = {}
@@ -678,21 +723,39 @@ class SQLiteStore:
             raise ValueError("stored prototype count does not match its rows")
         if row["encoder_frozen"] not in (0, 1):
             raise ValueError("stored encoder_frozen flag is invalid")
+        configuration = _load_json_mapping(row["configuration_json"])
+        if row["model_schema_version"] == 1:
+            if _META_CALIBRATOR_TRAINED_KEY in configuration:
+                raise ValueError(
+                    "schema 1 model cannot contain meta-calibrator training state"
+                )
+            meta_calibrator_trained = False
+        else:
+            if _META_CALIBRATOR_TRAINED_KEY not in configuration:
+                raise ValueError("stored meta-calibrator training state is missing")
+            meta_calibrator_trained = configuration.pop(
+                _META_CALIBRATOR_TRAINED_KEY
+            )
         state = EmitterModelState(
             schema_version=row["model_schema_version"],
             encoder_version=row["encoder_version"],
             encoder_frozen=bool(row["encoder_frozen"]),
             encoder_parameters=MappingProxyType(encoder_parameters),
+            meta_calibrator_parameters=(
+                MappingProxyType(meta_calibrator_parameters)
+                if meta_calibrator_parameters
+                else None
+            ),
+            meta_calibrator_trained=meta_calibrator_trained,
             base_emitters=_decode_emitter_ids(row["base_emitters_json"]),
             prototypes=MappingProxyType(prototypes),
             threshold_statistics=_decode_threshold(row["threshold_json"]),
-            configuration=MappingProxyType(
-                _load_json_mapping(row["configuration_json"])
-            ),
+            configuration=MappingProxyType(configuration),
             reproducibility=MappingProxyType(
                 _load_json_mapping(row["reproducibility_json"])
             ),
         )
+        state = _migrate_model_state(state)
         EmitterModel.from_state(state, device="cpu")
         return state
 
@@ -930,7 +993,7 @@ class SQLiteStore:
                 )
         elif identification.predicted_emitter is not None:
             raise ValueError("an unknown identification cannot predict an emitter")
-        if identification.known != (distance <= threshold):
+        if identification.known != (distance < threshold):
             raise ValueError(
                 "identification known flag is inconsistent with its distance"
             )
@@ -956,7 +1019,7 @@ class SQLiteStore:
             raise StoreCompatibilityError(
                 "identification threshold does not match the saved model"
             )
-        if identification.known != (distance <= statistics.threshold):
+        if identification.known != (distance < statistics.threshold):
             raise StoreCompatibilityError(
                 "identification decision does not match the saved model threshold"
             )
@@ -1170,6 +1233,58 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_store_schema_v1_to_v2(connection: sqlite3.Connection) -> None:
+    """Atomically apply the strict open-set boundary to schema-1 history."""
+
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        affected_emitter_keys = tuple(
+            row["predicted_emitter_key"]
+            for row in connection.execute(
+                """
+                SELECT DISTINCT predicted_emitter_key
+                FROM identifications
+                WHERE known = 1 AND distance = threshold
+                ORDER BY predicted_emitter_key
+                """
+            )
+        )
+        connection.execute(
+            """
+            UPDATE identifications
+            SET known = 0,
+                predicted_emitter_key = NULL,
+                predicted_emitter_json = NULL
+            WHERE known = 1 AND distance = threshold
+            """
+        )
+        for emitter_key in affected_emitter_keys:
+            bounds = connection.execute(
+                """
+                SELECT MIN(observed_at), MAX(observed_at)
+                FROM (
+                    SELECT observed_at
+                    FROM enrollments
+                    WHERE emitter_key = ?
+                    UNION ALL
+                    SELECT observed_at
+                    FROM identifications
+                    WHERE known = 1 AND predicted_emitter_key = ?
+                )
+                """,
+                (emitter_key, emitter_key),
+            ).fetchone()
+            connection.execute(
+                """
+                UPDATE emitters
+                SET first_seen_at = ?, last_seen_at = ?
+                WHERE emitter_key = ?
+                """,
+                (bounds[0], bounds[1], emitter_key),
+            )
+        connection.execute(f"PRAGMA user_version = {_STORE_SCHEMA_VERSION}")
+
+
 @contextmanager
 def _write_transaction(
     connection: sqlite3.Connection, operation: str
@@ -1375,7 +1490,7 @@ def _identification_from_row(row: sqlite3.Row) -> IdentificationRecord:
             raise ValueError("stored predicted-emitter identity is inconsistent")
     distance = _cosine_distance(row["distance"], "stored distance")
     threshold = _cosine_distance(row["threshold"], "stored threshold")
-    if bool(known) != (distance <= threshold):
+    if bool(known) != (distance < threshold):
         raise ValueError("stored identification decision is inconsistent")
     if known:
         if predicted_emitter != nearest_emitter:
